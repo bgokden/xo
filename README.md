@@ -9,7 +9,7 @@ You talk to an interface agent. It gives your request to one worker. When the wo
 This is kept simple on purpose: short instructions and few tools leave more room for your code in the small context of a local model. Big open-weight models work the same way, on your own server or a hosted one.
 
 ```sh
-cargo install --path . --locked
+brew install bgokden/tap/xo     # macOS and Linux; builds in a few minutes
 ollama pull qwen3:8b
 
 xo                              # interactive, in the current directory
@@ -18,6 +18,8 @@ xo -p "summarize src/" > out    # one-shot; only the answer goes to stdout
 git diff | xo -p "review this"
 xo -c                           # continue the last session here
 ```
+
+Without Homebrew, install it with Rust: `cargo install --git https://github.com/bgokden/xo --locked`.
 
 Without a configured model, xo picks the largest installed one that supports tools and fits in half of your RAM. The roles need a capable model. On small tasks (fixing a bug, adding a function, renaming across files), the local `qwen2.5:7b` got 9 of 18 right with an early version, and the hosted GPT-6 Luna 18 of 18. Larger local models have not been tested yet.
 
