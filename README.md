@@ -4,7 +4,9 @@
 
 It is a coding agent for the terminal that you can keep talking to while it works. One Rust binary, any mix of local and hosted models, [Ollama](https://ollama.com) by default.
 
-You talk to an interface agent. It gives your request to one worker. When the work has parts that can be done at the same time, a manager plans it as a graph of steps, and more workers join, up to a limit you can set. A few built-in tools, everything else is a command, no MCP.
+You talk to an interface agent. It gives your request to one worker. When the work has parts that can be done at the same time, a manager plans it as a graph of steps, and more workers join, up to a limit you can set. It has a few built-in tools, and everything else is a command.
+
+This is kept simple on purpose: short instructions and few tools leave more room for your code in the small context of a local model. Big open-weight models work the same way, on your own server or a hosted one.
 
 ```sh
 cargo install --path . --locked

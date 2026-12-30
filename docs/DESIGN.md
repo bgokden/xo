@@ -410,4 +410,4 @@ Planned backends:
 | Ollama Cloud | Config only (`kind = "ollama"` with `api_key_env`); needs testing |
 | OpenCode Go | Check which protocol each of its models uses; may need a new `Kind` |
 
-**No MCP.** External tool servers add processes, latency and many tool definitions to a small context. Command line tools already reach most of the same services through `bash`, and `brew install` adds more.
+**No MCP for now.** This is about simplicity, not a decision against it. Every tool definition takes up context, which small models have little of, and command line tools already reach most of the same services through `bash`. MCP can be added when someone needs it.
