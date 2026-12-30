@@ -1,0 +1,12 @@
+#!/bin/bash
+# Print the Homebrew formula for a published release tag.
+# Usage: scripts/release-formula OWNER VERSION > path/to/homebrew-tap/Formula/xo.rb
+set -euo pipefail
+owner=${1:?usage: release-formula OWNER VERSION}
+version=${2:?usage: release-formula OWNER VERSION}
+url="https://github.com/$owner/xo/archive/refs/tags/v$version.tar.gz"
+tarball=$(mktemp)
+trap 'rm -f "$tarball"' EXIT
+curl -fsSL -o "$tarball" "$url"
+sum=$(shasum -a 256 "$tarball" | cut -d' ' -f1)
+sed -e '1d' -e "s/OWNER/$owner/g" -e "s/VERSION/$version/g" -e "s/\"SHA256\"/\"$sum\"/" "$(dirname "$0")/../Formula/xo.rb"

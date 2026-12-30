@@ -1,0 +1,374 @@
+//! Built-in tools. To add one, implement `Tool` and list it in `all`.
+mod check;
+mod clone;
+mod fs;
+mod git;
+mod sandbox;
+mod search;
+mod shell;
+mod web;
+
+pub use check::Checks;
+pub use fs::read_text;
+pub use sandbox::available as has_sandbox;
+pub use search::project_files;
+pub use shell::{covers, exec, failed};
+pub use web::Links;
+
+use anyhow::{Context, Result, anyhow, bail};
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct Ctx {
+    /// Canonical project root.
+    pub cwd: PathBuf,
+    /// Byte budget for a single tool result.
+    pub max_output: usize,
+    /// Holds the full text of oversized prompts. The model may read it freely.
+    pub spill: PathBuf,
+    /// Holds downloaded repositories. The model may read them freely.
+    pub repos: PathBuf,
+    /// Asked before a file is changed, when others may be changing files too.
+    pub claim: Option<Claim>,
+    /// Files as this agent last saw them, by hash.
+    pub seen: Seen,
+    /// Web addresses from the user or a search, shared by all agents.
+    pub links: Arc<Links>,
+    /// Checks files after changes, for all agents.
+    pub checks: Arc<Checks>,
+    /// Called with a file that was read or changed. Returns what is known about it.
+    pub about: Option<About>,
+}
+
+pub type About = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
+/// Reserves a file for an agent, or says why that is not possible.
+pub type Claim = Arc<dyn Fn(&Path) -> Result<()> + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub struct Seen(Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>>);
+
+impl Seen {
+    fn hash(text: &str) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        text.hash(&mut h);
+        h.finish()
+    }
+
+    fn note(&self, path: &Path, text: &str) {
+        self.0.lock().unwrap().insert(path.into(), Self::hash(text));
+    }
+
+    fn knows(&self, path: &Path) -> bool {
+        self.0.lock().unwrap().contains_key(path)
+    }
+
+    /// Files that are not as the agent last saw them. Each change is reported once.
+    pub fn outdated(&self) -> Vec<PathBuf> {
+        let mut known = self.0.lock().unwrap();
+        let mut found = Vec::new();
+        known.retain(|path, hash| {
+            let now = std::fs::read(path).ok().map(|b| Self::hash(&String::from_utf8_lossy(&b)));
+            if now == Some(*hash) {
+                return true;
+            }
+            found.push(path.clone());
+            // A deleted file is not known any more.
+            now.is_some_and(|now| {
+                *hash = now;
+                true
+            })
+        });
+        found.sort();
+        found
+    }
+
+    /// Whether `text` is what the agent knows, if it knows the file at all.
+    fn is_current(&self, path: &Path, text: &str) -> bool {
+        self.0.lock().unwrap().get(path).is_none_or(|h| *h == Self::hash(text))
+    }
+}
+
+pub enum Access {
+    Free,
+    /// Needs approval. `key` is what an "always" answer remembers.
+    Ask {
+        key: String,
+        preview: String,
+    },
+}
+
+/// The outcome of a confined run.
+pub enum Confined {
+    Done(String),
+    /// It failed, probably because of what it was not allowed to do.
+    Blocked(String),
+}
+
+/// A question whose answer is JSON of a fixed shape. Unlike a tool call, the
+/// backend can enforce that shape while the model writes.
+pub struct Form {
+    pub ask: String,
+    pub schema: Value,
+}
+
+#[async_trait]
+pub trait Tool: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn description(&self) -> &'static str;
+    /// JSON schema `properties`, and the names of the required ones.
+    fn params(&self) -> (Value, &'static [&'static str]);
+    /// Whether it can never change anything, so that every agent may use it.
+    fn read_only(&self) -> bool {
+        false
+    }
+    /// For arguments too intricate for an ordinary call: how to ask for them
+    /// separately. They replace whatever the call contained.
+    fn form(&self) -> Option<Form> {
+        None
+    }
+    /// A question about valid arguments that can reveal what code cannot check.
+    fn review(&self, _args: &Value) -> Option<Form> {
+        None
+    }
+    /// The problem that the answer to `review` reveals, if any.
+    fn verdict(&self, _args: &Value, _answer: &Value) -> Option<String> {
+        None
+    }
+    /// Whether the agent has nothing left to do after a successful call.
+    fn ends_turn(&self) -> bool {
+        false
+    }
+    /// Validate the call and decide whether it needs approval. An error is
+    /// returned to the model and the tool does not run.
+    fn access(&self, args: &Value, ctx: &Ctx) -> Result<Access>;
+    async fn run(&self, args: &Value, ctx: &Ctx) -> Result<String>;
+    /// Run where it cannot do harm, so that nobody has to be asked. None if
+    /// that is not possible.
+    async fn run_confined(&self, _args: &Value, _ctx: &Ctx) -> Option<Result<Confined>> {
+        None
+    }
+
+    fn definition(&self) -> Value {
+        let (properties, required) = self.params();
+        json!({"type": "function", "function": {
+            "name": self.name(), "description": self.description(),
+            "parameters": {"type": "object", "properties": properties, "required": required},
+        }})
+    }
+}
+
+pub fn all() -> Vec<Arc<dyn Tool>> {
+    vec![
+        Arc::new(fs::Read),
+        Arc::new(fs::Write),
+        Arc::new(fs::Edit),
+        Arc::new(fs::Ls),
+        Arc::new(search::Find),
+        Arc::new(search::Grep),
+        Arc::new(shell::Bash),
+        Arc::new(git::Git),
+        Arc::new(web::WebSearch),
+        Arc::new(web::WebFetch),
+        Arc::new(clone::GitClone),
+    ]
+}
+
+/// All tools except the ones the user disabled.
+pub fn enabled(disabled: &[String]) -> Result<Vec<Arc<dyn Tool>>> {
+    let mut tools = all();
+    if let Some(bad) = disabled.iter().find(|d| !tools.iter().any(|t| t.name() == d.as_str())) {
+        bail!("disabled_tools: unknown tool `{bad}`");
+    }
+    tools.retain(|t| !disabled.iter().any(|d| d == t.name()));
+    Ok(tools)
+}
+
+// Argument helpers. Small local models often send numbers and booleans as strings.
+
+fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args[key].as_str().filter(|s| !s.is_empty())
+}
+
+fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
+    args[key].as_str().ok_or_else(|| anyhow!("missing required string argument `{key}`"))
+}
+
+fn opt_usize(args: &Value, key: &str) -> Option<usize> {
+    let v = &args[key];
+    v.as_u64()
+        .map(|n| n as usize)
+        .or_else(|| v.as_f64().map(|n| n as usize))
+        .or_else(|| v.as_str()?.trim().parse().ok())
+}
+
+fn flag(args: &Value, key: &str) -> bool {
+    args[key].as_bool().unwrap_or(args[key].as_str() == Some("true"))
+}
+
+impl Ctx {
+    /// Absolute path with symlinks and `..` resolved, for paths that may not exist yet.
+    pub fn resolve(&self, path: &str) -> Result<PathBuf> {
+        let path = match path.strip_prefix('~') {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+                crate::config::home().join(rest.trim_start_matches('/'))
+            }
+            _ => self.cwd.join(path),
+        };
+        let mut out = PathBuf::new();
+        for c in path.components() {
+            match c {
+                Component::ParentDir => {
+                    out.pop();
+                }
+                Component::CurDir => {}
+                c => {
+                    out.push(c);
+                    match out.canonicalize() {
+                        Ok(real) => out = real,
+                        // Writing through a dangling link would land somewhere unchecked.
+                        Err(_) if out.is_symlink() => bail!("{} is a broken symlink", out.display()),
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn show(&self, path: &Path) -> String {
+        match path.strip_prefix(&self.cwd) {
+            Ok(p) if p.as_os_str().is_empty() => ".".into(),
+            Ok(p) => p.display().to_string(),
+            Err(_) => path.display().to_string(),
+        }
+    }
+
+    /// Save text to a private file and return its path.
+    pub fn spill(&self, text: &str) -> Result<PathBuf> {
+        use std::io::Write;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.spill)?;
+        let ns = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos());
+        let path = self.spill.join(format!("{ns}.txt"));
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?.write_all(text.as_bytes())?;
+        Ok(path)
+    }
+
+    fn read_access(&self, tool: &str, path: &str) -> Result<Access> {
+        let p = self.resolve(path)?;
+        // `p` has its symlinks resolved, so the directories need the same.
+        let within = |dir: &PathBuf| p.starts_with(dir.canonicalize().as_ref().unwrap_or(dir));
+        Ok(if [&self.cwd, &self.spill, &self.repos].into_iter().any(within) {
+            Access::Free
+        } else {
+            Access::Ask { key: format!("outside:{tool}"), preview: format!("{} is outside the project", p.display()) }
+        })
+    }
+
+    /// Steps that run in parallel must not change the same file.
+    fn claim(&self, path: &Path) -> Result<()> {
+        self.claim.as_ref().map_or(Ok(()), |claim| claim(path))
+    }
+
+    /// Writes outside the project or into .git (hooks run code) never share
+    /// the ordinary write/edit approval.
+    fn write_key(&self, tool: &str, path: &Path) -> String {
+        let in_git = path.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".git"));
+        if path.starts_with(&self.cwd) && !in_git { tool.into() } else { format!("outside:{tool}") }
+    }
+}
+
+fn floor(s: &str, mut i: usize) -> usize {
+    i = i.min(s.len());
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Keep the start of `s`.
+pub fn clip_head(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.into();
+    }
+    format!("{}\n[truncated: showing the first {max} of {} bytes]", &s[..floor(s, max)], s.len())
+}
+
+/// Keep the end of `s`, where command errors usually are.
+pub fn clip_tail(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.into();
+    }
+    format!("[truncated: showing the last {max} of {} bytes]\n{}", s.len(), &s[floor(s, s.len() - max)..])
+}
+
+/// Keep the start and the end of `s`, in at most about `max` bytes.
+pub fn clip_middle(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.into();
+    }
+    let half = max.saturating_sub(60) / 2;
+    let (a, b) = (floor(s, half), floor(s, s.len() - half));
+    format!("{}\n[… {} bytes omitted …]\n{}", &s[..a], b - a, &s[b..])
+}
+
+/// Deletes a directory when dropped, also when the call is cancelled.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+pub fn test_ctx() -> (tempfile::TempDir, Ctx) {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    (
+        dir,
+        Ctx {
+            cwd,
+            max_output: 10_000,
+            spill: PathBuf::from("/nonexistent/spill"),
+            repos: PathBuf::from("/nonexistent/repos"),
+            claim: None,
+            seen: Default::default(),
+            links: Default::default(),
+            checks: Default::default(),
+            about: None,
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_cannot_escape_unnoticed() {
+        let (_d, ctx) = test_ctx();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), ctx.cwd.join("link")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("nope"), ctx.cwd.join("dangling")).unwrap();
+        let key = |p: &str| ctx.write_key("write", &ctx.resolve(p).unwrap());
+        assert_eq!(key("a/new/file.rs"), "write");
+        assert_eq!(key("a/../b"), "write");
+        for p in ["../x", "/etc/hosts", "link/x", "~/x", ".git/hooks/pre-commit", ".GIT/config"] {
+            assert_eq!(key(p), "outside:write", "{p}");
+        }
+        assert!(ctx.resolve("dangling").is_err());
+        assert!(matches!(ctx.read_access("read", "link/x").unwrap(), Access::Ask { .. }));
+    }
+
+    #[test]
+    fn clips_on_char_boundaries() {
+        assert!(clip_head("ééé", 3).starts_with("é\n"));
+        assert!(clip_tail("ééé", 3).ends_with("éé") || clip_tail("ééé", 3).ends_with('é'));
+    }
+}

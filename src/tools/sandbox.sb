@@ -1,0 +1,41 @@
+; What a command may do when nobody is asked (macOS sandbox-exec).
+; Later rules win over earlier ones of the same operation.
+(version 1)
+(deny default)
+(allow process-exec process-fork sysctl-read user-preference-read)
+(allow signal process-info* (target same-sandbox))
+(allow ipc-posix-sem ipc-posix-shm*)
+(allow pseudo-tty)
+(allow file-ioctl (subpath "/dev"))
+; Users and groups, network settings, notifications and the log. Services that start programs or
+; change settings, such as launchd, LaunchServices and cfprefsd, are missing on purpose.
+(allow mach-lookup
+  (global-name "com.apple.system.opendirectoryd.libinfo")
+  (global-name "com.apple.system.opendirectoryd.membership")
+  (global-name "com.apple.SystemConfiguration.configd")
+  (global-name "com.apple.system.notification_center")
+  (global-name "com.apple.system.logger"))
+
+; Tests often start a server. Everything beyond this machine is closed.
+(allow network-bind network-inbound (local ip "localhost:*"))
+(allow network-outbound (remote ip "localhost:*"))
+
+; The home folder holds keys and private files, so only toolchains can be read there.
+(define (home path) (string-append (param "HOME") path))
+(allow file-read*)
+(deny file-read-data (subpath (param "HOME")))
+(allow file-read-data
+  (subpath (home "/.cargo")) (subpath (home "/.rustup")) (subpath (home "/go"))
+  (subpath (home "/.nvm")) (subpath (home "/.pyenv")) (subpath (home "/.local/bin"))
+  (subpath (home "/.local/share/uv"))
+  (literal (home "/.gitconfig")) (literal (home "/.gitignore")) (literal (home "/.gitignore_global")))
+(deny file-read-data (regex #"/\.cargo/credentials"))
+
+(allow file-read-data file-write*
+  (subpath (param "PROJECT")) (subpath (param "TEMP")) (subpath "/private/tmp"))
+(allow file-write*
+  (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty")
+  (literal "/dev/stdout") (literal "/dev/stderr") (subpath "/dev/fd"))
+; Git hooks run later, outside the sandbox.
+(deny file-write* (require-all (subpath (param "PROJECT")) (regex #"/\.[gG][iI][tT](/|$)")))
+(deny file-read-data file-write* (subpath (param "CONFIG")) (subpath (param "DATA")))
