@@ -56,6 +56,18 @@ impl Team {
         } else if !takes_back && (found["kind"] != "lasting" || !theirs) {
             return;
         }
+        // Next to a task, models take its details for rules. A message that is nothing but the rule has no such details.
+        if !takes_back && words != plain(&message) {
+            let ask = format!("{}\n\n# The message\n{message}\n\n# The marked sentence\n{words}", prompt::RULE_SCOPE);
+            let form = object(json!({"about": {"type": "string", "enum": ["this", "project"]}}));
+            let about = asker.ask_json(&[Message::new("user", ask)], &form).await.unwrap_or_default();
+            if about["about"] == "this" {
+                ui.notice(&format!(
+                    "not noted, only about this task: {words} (to keep it as a rule, send it on its own)"
+                ));
+                return;
+            }
+        }
         self.note_down(&json!({"note": words, "from": "user", "replaces": found["replaces"]}), &rules, ui).await;
     }
 

@@ -455,6 +455,8 @@ async fn a_rule_of_the_user_is_noted_in_their_words() {
         o.interface.forms.lock().unwrap().extend([answered, found]);
         o.team.user_says(text);
         o.settled().await;
+        // What a message did not need must not answer the next one.
+        o.interface.forms.lock().unwrap().clear();
     };
     says("Fix it. Never use  tabs here.", "Never use tabs here.", "lasting", json!([])).await;
     assert_eq!(rules(), ["Never use tabs here."]);
@@ -477,6 +479,28 @@ async fn a_rule_of_the_user_is_noted_in_their_words() {
     let long = format!("Use tabs again. {}", "Many other words. ".repeat(60));
     says(&long, "", "task", json!([4])).await;
     assert!(rules().len() == 1 && rules()[0].starts_with("Use tabs again."), "{:?}", rules());
+}
+
+#[tokio::test]
+async fn a_detail_of_a_task_is_not_noted_as_a_rule() {
+    let o = direct(vec![say("fine"); 6], vec![], vec![]);
+    let rules = || o.team.notes().unwrap().all().into_iter().map(|n| n.text).collect::<Vec<_>>();
+    let says = async |text: &str, words: &str, about: &str| {
+        let found = json!({"kind": "lasting", "words": words, "replaces": []});
+        let forms = [json!({"next": "answered"}), found, json!({"about": about})];
+        o.interface.forms.lock().unwrap().extend(forms);
+        o.team.user_says(text);
+        o.settled().await;
+        std::mem::take(&mut *o.interface.forms.lock().unwrap()).len()
+    };
+    assert_eq!(says("Add an export. It must never print.", "It must never print.", "this").await, 0);
+    assert!(rules().is_empty(), "{:?}", rules());
+    assert_eq!(says("Add an export. Commands must never print.", "Commands must never print.", "project").await, 0);
+    assert_eq!(rules(), ["Commands must never print."]);
+    assert_eq!(says("Dates are  always in UTC.", "Dates are always in UTC.", "this").await, 1, "nothing to ask");
+    assert_eq!(rules().len(), 2);
+    says("Fix the menu. Keep all functions short.", "Keep all functions short.", "").await;
+    assert_eq!(rules().len(), 3, "without an answer, the user's words are kept");
 }
 
 #[tokio::test]

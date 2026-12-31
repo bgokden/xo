@@ -141,6 +141,27 @@ How the thing to be built or changed should behave is part of the task, even if 
 If it is lasting, copy into words the part of the message that states it, with the reason if there is one, exactly as the \
 user wrote it and without the task. Otherwise leave words empty.";
 
+pub const RULE_SCOPE: &str = "A user of a coding assistant wrote the message below. What is the marked sentence about?
+
+- \"this\": only the one thing that the message asks for, for example how the new function, page or command \
+should behave.
+- \"project\": more than that one thing, for example all functions, pages or commands, the whole project, or how \
+to work on it.
+
+Examples:
+- \"Add a login page. It must never show the password.\" Marked: \"It must never show the password.\" It is \
+about the login page, which the message asks for: \"this\".
+- \"Add a login page. Pages must never load anything from other sites.\" Marked: \"Pages must never load \
+anything from other sites.\" It is about all pages: \"project\".
+- \"Write a sort function that must always be stable.\" Marked: \"must always be stable\" It is about the sort \
+function, which the message asks for: \"this\".
+- \"Fix the menu. Always run the linter before you finish.\" Marked: \"Always run the linter before you \
+finish.\" It is about how to work: \"project\".
+- \"Write a report for the sales team. Reports always start with a summary.\" Marked: \"Reports always start \
+with a summary.\" It is about all reports, not only this one: \"project\".
+- \"Add a price to the product. Names are always in English, everywhere.\" Marked: \"Names are always in \
+English, everywhere.\" The message does not ask for names, so it is about something else: \"project\".";
+
 pub const RULES_TAKEN_BACK: &str = "In replaces, list the numbers of the earlier rules below that the message contradicts \
 or takes back. Most messages take back none.";
 
