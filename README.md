@@ -21,6 +21,16 @@ Without Homebrew, install it with Rust: `cargo install --git https://github.com/
 
 Without a configured model, xo picks the largest installed one that supports tools and fits in half of your RAM. The roles need a capable model. On small tasks (fixing a bug, adding a function, renaming across files), the local `qwen2.5:7b` got 9 of 18 right with an early version, and the hosted GPT-6 Luna 18 of 18. Larger local models have not been tested yet.
 
+## How it works
+
+**Optimized for open-weight models.** Smaller models lose track, forget instructions and sometimes report work that they have not done. Short instructions, few tools and a rolling summary leave room for your code in a small context. Decisions are short questions with a fixed set of answers, and your own words reach every worker unchanged.
+
+**Deterministic orchestration.** Models propose the steps and write the code. The rules around them are ordinary code: which steps can run at the same time, who may change a file, how often something is tried, and when a step counts as done. Earlier states are kept for `/undo`.
+
+**Independent verification.** xo lists the changed files and the commands from what really happened, not from a worker's report, and runs the checks of a plan itself. Then an agent that did not do the work compares the changes with your request. This catches a lot, but not everything, so look at the changes yourself too.
+
+[docs/DESIGN.md](docs/DESIGN.md) has the details.
+
 ## Limits
 
 xo is an early version. Before you rely on it:
