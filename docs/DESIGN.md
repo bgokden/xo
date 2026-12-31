@@ -11,7 +11,7 @@ xo is a small team in one process. You talk to an **interface agent**, which pas
 | `ui` | What agents show and ask; prints lines when there is no window |
 | `window` | The full-screen interface: drawing, keys, scrolling |
 | `text`, `theme`, `input` | Wrapping, Markdown and code; colors; the line being typed and its history |
-| `team` | Interface agent, manager, workers, scheduling, and the tools they use to talk to each other |
+| `team` | Interface agent, manager and scheduling. In `team/`: how a step is worked on (`work`), the second look and notes (`review`), and the tools they use to talk to each other (`talk`) |
 | `plan` | The graph of steps and which may run together; no I/O |
 | `history` | The project before and after each request, to show changes and undo them |
 | `embed` | How similar two texts are, with a built-in model |
@@ -398,7 +398,7 @@ Alternatives that were tried: DuckDuckGo's HTML page refused after about five re
 
 ## Extending
 
-**A tool:** implement `Tool` and list it in `tools::all`. `access` validates arguments and decides on approval; `run` does the work. Every tool definition is sent with every request, so each one has to earn its tokens. Prefer a plain command through `bash`; a built-in tool is justified when it runs in-process (`read`, `edit`, `grep`), or is safe enough to skip approval where the raw command is not (`git`). That leaves eleven: pi's four (`read`, `write`, `edit`, `bash`) and four read-only ones (`ls`, `find`, `grep`, `git`) that never ask inside the project, and `web_search`, `web_fetch` and `git_clone`. The web tools exist because `bash` is exclusive: with `curl`, research could not run in parallel, and the interface agent and manager could not look anything up. There is no tool for Homebrew because `brew` exists. The tools agents use to reach each other (`tell_manager`, `plan` and so on) are in `team`, and each agent only gets its own.
+**A tool:** implement `Tool` and list it in `tools::all`. `access` validates arguments and decides on approval; `run` does the work. Every tool definition is sent with every request, so each one has to earn its tokens. Prefer a plain command through `bash`; a built-in tool is justified when it runs in-process (`read`, `edit`, `grep`), or is safe enough to skip approval where the raw command is not (`git`). That leaves eleven: pi's four (`read`, `write`, `edit`, `bash`) and four read-only ones (`ls`, `find`, `grep`, `git`) that never ask inside the project, and `web_search`, `web_fetch` and `git_clone`. The web tools exist because `bash` is exclusive: with `curl`, research could not run in parallel, and the interface agent and manager could not look anything up. There is no tool for Homebrew because `brew` exists. The tools agents use to reach each other (`tell_manager`, `plan` and so on) are in `team/talk.rs`, and each agent only gets its own.
 
 **A server** that speaks a known protocol needs only a `[backends.<name>]` entry. **A new protocol** implements `Provider` and adds a `config::Kind`.
 

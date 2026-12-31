@@ -1,5 +1,6 @@
 //! The line being typed, with its history.
 use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use unicode_width::UnicodeWidthChar;
 
@@ -33,7 +34,10 @@ fn unescape(line: &str) -> String {
 impl Input {
     /// Read the history, one entry per line with line breaks written as `\n`.
     pub fn open(file: PathBuf) -> Self {
-        let saved = std::fs::read_to_string(&file).unwrap_or_default();
+        let saved = std::fs::read(&file).unwrap_or_default();
+        let saved = String::from_utf8_lossy(&saved);
+        // What people type can be private, and older versions let others read it.
+        let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
         let mut history: Vec<String> = saved.lines().filter(|l| !l.starts_with("#V")).map(unescape).collect();
         history.drain(..history.len().saturating_sub(MAX_HISTORY));
         Self { history, file: Some(file), ..Default::default() }
@@ -70,7 +74,7 @@ impl Input {
             // Losing the history is no reason to stop.
             if let Some(file) = &self.file {
                 let line = entry.replace('\\', "\\\\").replace('\n', "\\n");
-                let open = std::fs::OpenOptions::new().create(true).append(true).open(file);
+                let open = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(file);
                 let _ = open.and_then(|mut f| writeln!(f, "{line}"));
             }
         }

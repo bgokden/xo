@@ -16,7 +16,11 @@ use tokio::sync::{Notify, oneshot};
 /// Drop control characters so model or tool output cannot move the cursor,
 /// recolor text or otherwise disguise what a permission prompt shows.
 pub fn sanitize(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
+    // These change the direction of what follows or cannot be seen, so a command could look like another one.
+    let hides =
+        |c| matches!(c, '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}');
+    let shown = s.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+    shown.map(|c| if hides(c) { '\u{fffd}' } else { c }).collect()
 }
 
 fn one_line(s: &str, max: usize) -> String {
@@ -531,6 +535,7 @@ mod tests {
     #[test]
     fn strips_escapes() {
         assert_eq!(sanitize("a\x1b[2Kb\rc\n\u{9b}d"), "a[2Kbc\nd");
+        assert_eq!(sanitize("rm \u{202e}txt.a\u{2066} é 👩‍💻"), "rm \u{fffd}txt.a\u{fffd} é 👩‍💻");
     }
 
     #[tokio::test]
