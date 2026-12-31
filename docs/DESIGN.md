@@ -263,7 +263,7 @@ These are upper bounds. For a model with a small context, the window is at most 
 A message that does not fit must never end a turn. The defences, in order:
 
 1. **Tool results** are limited to a third of the window each, and calls made in the same reply share a budget of two thirds. The result says what was cut and how to get the rest.
-2. **Prompts** larger than half the window (a pasted log, a piped file) are saved to `~/.local/share/xo/spill/`. The model sees the start, the end and the path, and can use `read` or `grep` on the file without approval.
+2. **Prompts** larger than half the window (a pasted log, a piped file) are saved to `~/.local/share/xo/spill/`. The model sees the start, the end and the path, and can use `read` or `grep` on the file without approval. These files are deleted after 30 days.
 3. **Instruction files** share a quarter of the context. The most specific file gets space first.
 4. **Material to summarize** that exceeds one request is folded in several passes.
 5. **If summarizing fails**, a plain outline (first line of each message and its tool calls) takes the summary's place.
@@ -280,7 +280,7 @@ A fold blocks the turn for one model call; running it in the background while th
 
 ## Sessions
 
-One append-only JSONL file per session with the conversation you see, in `~/.local/share/xo/sessions/<project>/`, readable only by the user. A folder of the same name holds the manager's transcript, one per step, and the plan. Records are `message`, `fold {count, summary}` or `plan`. Loading replays them, so a fold never deletes history, and a line torn by a crash is skipped.
+One append-only JSONL file per session with the conversation you see, in `~/.local/share/xo/sessions/<project>/`, readable only by the user. A folder of the same name holds the manager's transcript, one per step, and the plan. Records are `message`, `fold {count, summary}` or `plan`. Loading replays them, so a fold never deletes history, and a line torn by a crash is skipped. Two projects can have the same folder name, such as `a-b` and `a/b`; the file `project` says whose folder it is, and the second project gets another name. `xo -c` continues the session that was used last.
 
 ## Models
 
@@ -296,7 +296,7 @@ Each role has an ordered list of `backend/model` entries, on any mix of backends
 | `reviewer` | The second look; a stronger model than `worker` makes sense, since it is one request | `worker` |
 | `summary` | Folding old messages | The agent's own model |
 
-- **Fallback.** If a backend fails, the next entry is tried; each once per run, so this ends. The following run starts at the top again. With nothing left, temporary errors (rate limits, overload) are retried three times with growing pauses.
+- **Fallback.** If a backend fails, the next entry is tried; each once per run, so this ends. The following run starts at the top again. With nothing left, temporary errors (rate limits, overload, a lost connection) are retried three times with growing pauses.
 - **Light models hand over.** Small steps go to `light` first. After three failed tool calls in a row, the same call three times, or an empty reply, `worker` continues with the same context. This evidence is better than guessing from the request, so there is no classifier; the manager's `size` is the only guess.
 - **Consent.** Using a hosted backend sends it the conversation, including file contents. The first entry of each list is your deliberate choice and is used directly. xo asks once per session before falling back to any other hosted backend (`send:<backend>`). Servers on this machine or a private network count as local; Ollama's `-cloud` models do not.
 - **Laziness.** Backends are contacted when first needed, so one that is down does not stop the others.
@@ -309,6 +309,7 @@ Each role has an ordered list of `backend/model` entries, on any mix of backends
 - **Only files that changed during the request are restored.** If you changed one of them afterwards, `/undo` stops and names it; `/undo anyway` overwrites it. What you change while the work is going on cannot be told apart.
 - **Failed work is not undone by itself,** because it is often nearly right and the next attempt builds on it. The only exception is after two attempts in a row that ran out of steps (see "Team"). This also puts back what you changed in these files in the meantime.
 - **Not saved:** files that git ignores, files over 10 MB, and what exceeds 1 GB in total. Databases, other folders and commits cannot be undone either.
+- **What was there before is never deleted.** If a request makes git ignore less, or makes a large file small, files appear that no earlier state has. `/undo` only deletes files that would have been saved if they had existed, and names the others.
 - It reaches back to the start of the session. States older than two weeks are deleted.
 - The repository contains copies of the project's files, so only the user can open it. Settings and attributes that would run programs or change line ends are turned off.
 - Without `git`, everything else still works, but there is no `/undo` and no second look.
