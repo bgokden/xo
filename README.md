@@ -1,12 +1,16 @@
 # xo: your second-in-command for code
 
-**xo** is your executive officer, the second-in-command. You give the orders; it plans the work, runs the crew and reports back.
+**xo** is a coding agent for the terminal, built for open-weight models. It is your executive officer: you give the orders; it organizes the work, checks it and reports back.
 
-It is a coding agent for the terminal that you can keep talking to while it works. One Rust binary, any mix of local and hosted models, [Ollama](https://ollama.com) by default.
+Open models are good at writing code, but the smaller ones lose track, forget instructions and report work that they have not done. So xo does not rely on their word:
 
-You talk to an interface agent. It gives your request to one worker. When the work has parts that can be done at the same time, a manager plans it as a graph of steps, and more workers join, up to a limit you can set. It has a few built-in tools, and everything else is a command.
+- **The order is kept by code.** Models propose the steps. The program decides which ones can run at the same time, locks the files they change, limits how often something is tried, and keeps earlier states for `/undo`.
+- **The work is checked by someone else.** xo lists the changed files and commands from what really happened, and runs the checks of a plan itself. Then an agent that did not do the work compares the changes with your exact words.
+- **A small context is enough.** Short instructions, few tools and a rolling summary leave room for your code.
 
-This is kept simple on purpose: short instructions and few tools leave more room for your code in the small context of a local model. Big open-weight models work the same way, on your own server or a hosted one.
+One worker does most jobs. Others join only when parts of the work can be done at the same time, and you can keep talking while they work.
+
+It is one Rust binary, with [Ollama](https://ollama.com) by default. Big open-weight models work the same way, on your own server or a hosted one, and so does any other model behind an OpenAI-compatible server.
 
 ```sh
 brew install bgokden/tap/xo     # macOS and Linux; builds in a few minutes
