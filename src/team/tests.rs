@@ -120,12 +120,12 @@ async fn the_user_can_chat_while_work_goes_on() {
         600,
     );
     o.team.user_says("go");
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(o.team.running(), 1);
+    until(|| o.team.running() == 1).await;
     o.team.user_says("how is it going?");
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let last = seen(&o.interface).pop().unwrap();
-    assert!(last.contains("how is it going?") && last.contains("[>] slow"), "{last}");
+    let asked = || seen(&o.interface).into_iter().find(|m| m.contains("how is it going?"));
+    until(|| asked().is_some()).await;
+    let last = asked().unwrap();
+    assert!(last.contains("[>] slow"), "{last}");
     assert_eq!(o.team.running(), 1);
     assert!(o.settled().await);
 }
@@ -454,16 +454,33 @@ async fn a_plan_gets_its_second_look_at_the_end() {
     assert!(seen(&o.manager)[1].contains("fixed it"));
 }
 
+/// Wait for something to happen, however busy the computer is.
+async fn until(happened: impl Fn() -> bool) {
+    let wait = async {
+        while !happened() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), wait).await.expect("it should have happened");
+}
+
 #[tokio::test]
 async fn new_words_reach_a_running_worker_before_its_work_counts() {
     let o = direct(
         vec![forward(), say("ok"), forward(), say("ok"), say("done"), say("done")],
         vec![say("the worker knows"); 2],
-        vec![calls("bash", json!({"command": "sleep 0.5; echo tabs > a.txt"})), say("used tabs"), say("now spaces")],
+        vec![
+            calls("bash", json!({"command": "until [ -e go ]; do sleep 0.02; done; echo tabs > a.txt"})),
+            say("used tabs"),
+            say("now spaces"),
+        ],
     );
     o.team.user_says("indent it");
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    until(|| !seen(&o.worker).is_empty()).await;
     o.team.user_says("use spaces please");
+    // The worker is still busy when the message has been passed on.
+    until(|| !seen(&o.manager).is_empty()).await;
+    std::fs::write(o.cwd.join("go"), "").unwrap();
     o.settled().await;
     let told = seen(&o.worker);
     let news = told.iter().position(|m| m.contains("While you worked")).expect("the worker hears of it");

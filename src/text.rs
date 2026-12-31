@@ -36,6 +36,11 @@ pub fn cut(s: &str, width: usize) -> String {
         }
         out.push(c);
     }
+    // Characters that are drawn as one, such as some emoji, can be wider or
+    // narrower together than on their own. The whole is what counts.
+    while !out.is_empty() && out.width() >= width {
+        out.pop();
+    }
     if width == 0 { out } else { out + "…" }
 }
 
@@ -520,6 +525,23 @@ mod tests {
 
     fn wrapped(s: &str, width: usize) -> Vec<String> {
         plain(&wrap(&[run(s, BOLD)], width, &run("> ", theme().dim), &run("  ", theme().dim)))
+    }
+
+    #[test]
+    fn cut_text_is_never_too_wide() {
+        for s in [
+            "a\nb\nc\nd",
+            "☁\u{fe0f}☁\u{fe0f}☁\u{fe0f}",
+            "👩‍💻👩‍💻👩‍💻",
+            "漢字漢字",
+            "e\u{301}e\u{301}e\u{301}",
+            "plain text",
+        ] {
+            for width in 0..12 {
+                let short = cut(s, width);
+                assert!(short.width() <= width, "{s:?} cut to {width}: {short:?}");
+            }
+        }
     }
 
     #[test]
