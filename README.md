@@ -77,7 +77,7 @@ When a step needs permission, it says what it wants to do. Press `1` for yes, `2
 
 Without a terminal, anything that needs approval is refused unless it is in `auto_approve` or you pass `--yolo`. An approved command runs with your full permissions.
 
-`--auto`, or `/auto` while it runs, asks much less. Files in the project change without asking, and commands run in a sandbox: they can only change the project and temporary files, cannot use the internet, and cannot read most of your home folder. If a command fails because of that, such as `npm install`, xo asks whether to run it again without the sandbox. They can still delete files in the project; `/undo` brings those back, except files that git ignores and files over 10 MB. The sandbox needs macOS; elsewhere commands still ask.
+`--auto`, or `/auto` while it runs, asks much less. Files in the project change without asking, and commands run in a sandbox: they can only change the project and temporary files, cannot use the internet, and cannot read most of your home folder. If a command fails because of that, such as `npm install`, xo asks whether to run it again without the sandbox. They can still delete files in the project; `/undo` brings those back, except files that git ignores and files over 10 MB. Where there is no sandbox (see the limits above), commands still ask.
 
 ## Configuration
 
