@@ -212,6 +212,9 @@ fn replace(text: &str, old: &str, new: &str, all: bool) -> Result<String> {
     if old == new {
         bail!("old_text and new_text are identical");
     }
+    if all && new.contains(old) && old != new && !new.contains('\n') {
+        return rename(text, old, new);
+    }
     let n = text.matches(old).count();
     if n == 1 || (n > 1 && all) {
         return Ok(text.replace(old, new));
@@ -247,6 +250,20 @@ fn replace(text: &str, old: &str, new: &str, all: bool) -> Result<String> {
         _ if text.matches(&unescape(old)).count() == 1 => Ok(text.replace(&unescape(old), &unescape(new))),
         _ => bail!("old_text was not found; read the file again and copy the text exactly, including indentation"),
     }
+}
+
+/// Replace every `old` that is not part of a `new` already. Models repeat a rename such as `mail` to `email`, and that
+/// must not give `eemail`.
+fn rename(text: &str, old: &str, new: &str) -> Result<String> {
+    let parts: Vec<String> = text.split(new).map(|part| part.replace(old, new)).collect();
+    let result = parts.join(new);
+    if result == text {
+        bail!(match text.contains(new) {
+            true => "nothing to replace: every old_text in this file is part of a new_text already",
+            false => "old_text was not found; read the file again and copy the text exactly, including indentation",
+        });
+    }
+    Ok(result)
 }
 
 fn unescape(s: &str) -> String {
@@ -376,6 +393,11 @@ mod tests {
         assert!(replace("a a", "a", "b", false).unwrap_err().to_string().contains("2 times"));
         assert_eq!(replace("a a", "a", "b", true).unwrap(), "b b");
         assert!(replace("abc", "zzz", "b", false).is_err());
+        // The same rename again, also when only some of it is done.
+        assert_eq!(replace("mail, email, has_mail", "mail", "email", true).unwrap(), "email, email, has_email");
+        assert!(replace("email", "mail", "email", true).unwrap_err().to_string().contains("already"));
+        assert!(replace("x", "mail", "email", true).unwrap_err().to_string().contains("not found"));
+        assert_eq!(replace("}\n}", "}", "}\n}", true).unwrap(), "}\n}\n}\n}", "more lines are not a rename");
         // Trailing whitespace is forgiven; indentation is not.
         assert_eq!(replace("x  \n  y\nz\n", "x\n  y", "q", false).unwrap(), "q\nz\n");
         assert!(replace("  y\n", "y \n", "q", false).is_err());

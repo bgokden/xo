@@ -80,6 +80,10 @@ impl Tool for Git {
             Some(_) if text.to_lowercase().contains("not a git repository") => {
                 bail!("this project is not a git repository")
             }
+            // git calls this fatal, and models then try to repair the repository.
+            Some(_) if text.contains("does not have any commits yet") || text.contains("bad revision 'HEAD'") => {
+                Ok("[no commits yet, which is no problem; there is just no history to look at]".into())
+            }
             Some(_) => bail!("{}", clip_head(text.trim_end(), 2000)),
             None => bail!("git timed out"),
         }
@@ -103,6 +107,17 @@ mod tests {
         let _ = std::fs::remove_file(ctx.cwd.join("ran"));
         assert!(Git.run(&json!({"action": "diff"}), &ctx).await.is_err());
         assert!(!ctx.cwd.join("ran").exists());
+    }
+
+    #[tokio::test]
+    async fn a_new_repository_is_no_error() {
+        let (_d, ctx) = test_ctx();
+        let mut init = tokio::process::Command::new("git");
+        shell::exec(init.args(["init", "-q"]).current_dir(&ctx.cwd), Duration::from_secs(20)).await.unwrap();
+        for action in [json!({"action": "log"}), json!({"action": "show"}), json!({"action": "diff", "rev": "HEAD"})] {
+            let answer = Git.run(&action, &ctx).await;
+            assert!(answer.as_ref().is_ok_and(|t| t.contains("no commits yet")), "{action}: {answer:?}");
+        }
     }
 
     #[test]
