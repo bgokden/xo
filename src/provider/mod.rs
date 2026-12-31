@@ -101,9 +101,25 @@ impl std::fmt::Display for StatusError {
 
 impl std::error::Error for StatusError {}
 
+/// The backend stopped in the middle of its answer.
+#[derive(Debug)]
+pub struct CutOff;
+
+impl std::fmt::Display for CutOff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the backend closed the connection before it had finished")
+    }
+}
+
+impl std::error::Error for CutOff {}
+
 /// Whether trying the same request again shortly may work.
 pub fn is_transient(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<StatusError>().is_some_and(|e| matches!(e.status, 408 | 429 | 500 | 502 | 503 | 504 | 529))
+    match e.downcast_ref::<StatusError>() {
+        Some(e) => matches!(e.status, 408 | 429 | 500 | 502 | 503 | 504 | 529),
+        // The connection failed, before or during the answer.
+        None => e.is::<CutOff>() || e.downcast_ref::<reqwest::Error>().is_some_and(|e| !e.is_builder()),
+    }
 }
 
 /// Whether the backend understood the request but will not serve it like this.

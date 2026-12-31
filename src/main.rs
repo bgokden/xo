@@ -124,6 +124,31 @@ async fn first_available(models: &mut Models, permissions: &Permissions) -> Resu
     bail!("no model is available\n  {}", errors.join("\n  "))
 }
 
+/// Wait until xo is told to end, by another program or because the terminal was closed. Commands have process groups of
+/// their own, so they would go on without it. Returns the exit code.
+async fn killed() -> i32 {
+    use tokio::signal::unix::{SignalKind, signal};
+    let wait = |kind: SignalKind| async move {
+        match signal(kind) {
+            Ok(mut s) => drop(s.recv().await),
+            Err(_) => std::future::pending().await,
+        }
+        128 + kind.as_raw_value()
+    };
+    tokio::select! {
+        code = wait(SignalKind::terminate()) => code,
+        code = wait(SignalKind::hangup()) => code,
+    }
+}
+
+/// The same, or Ctrl-C.
+async fn stopped() -> i32 {
+    tokio::select! {
+        code = killed() => code,
+        _ = tokio::signal::ctrl_c() => 130,
+    }
+}
+
 /// Returns the exit code.
 async fn start() -> Result<i32> {
     let cli = Cli::parse();
@@ -206,7 +231,7 @@ async fn start() -> Result<i32> {
         // Leaving on Ctrl-C cancels the agent, which ends its child processes.
         return tokio::select! {
             finished = solo::run(setup, session, saved.interface, &prompt) => Ok(i32::from(!finished)),
-            _ = tokio::signal::ctrl_c() => Ok(130),
+            code = stopped() => Ok(code),
         };
     }
     one_shot(setup, session, saved, &prompt).await
@@ -228,11 +253,11 @@ async fn one_shot(setup: Setup, session: Session, saved: Saved, prompt: &str) ->
             }
             Ok(i32::from(!finished))
         }
-        _ = tokio::signal::ctrl_c() => {
+        code = stopped() => {
             team.dismiss();
             // Let the cancelled tasks end their child processes.
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            Ok(130)
+            Ok(code)
         }
     }
 }

@@ -12,7 +12,7 @@ pub use check::Checks;
 pub use fs::read_text;
 pub use sandbox::available as has_sandbox;
 pub use search::project_files;
-pub use shell::{covers, exec};
+pub use shell::{covers, exec, with_ending};
 pub use web::Links;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -321,6 +321,7 @@ impl Ctx {
         use std::io::Write;
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.spill)?;
+        prune(&self.spill);
         let ns = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos());
         let path = self.spill.join(format!("{ns}.txt"));
         std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?.write_all(text.as_bytes())?;
@@ -348,6 +349,19 @@ impl Ctx {
     fn write_key(&self, tool: &str, path: &Path) -> String {
         let in_git = path.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".git"));
         if path.starts_with(&self.cwd) && !in_git { tool.into() } else { format!("outside:{tool}") }
+    }
+}
+
+/// Texts that were too long to show are deleted after this time. They can contain private things.
+const SPILL_EXPIRES: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 3600);
+
+fn prune(spill: &Path) {
+    let old = |e: &std::fs::DirEntry| {
+        let changed = e.metadata().and_then(|m| m.modified()).ok();
+        changed.and_then(|t| t.elapsed().ok()).is_some_and(|age| age > SPILL_EXPIRES)
+    };
+    for e in std::fs::read_dir(spill).into_iter().flatten().flatten().filter(old) {
+        let _ = std::fs::remove_file(e.path());
     }
 }
 
@@ -417,6 +431,17 @@ pub fn test_ctx() -> (tempfile::TempDir, Ctx) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_texts_are_not_kept_forever() {
+        let (_d, mut ctx) = test_ctx();
+        ctx.spill = ctx.cwd.join("spill");
+        let (old, recent) = (ctx.spill("old").unwrap(), ctx.spill("recent").unwrap());
+        let then = std::time::SystemTime::now() - SPILL_EXPIRES - std::time::Duration::from_secs(60);
+        std::fs::File::options().write(true).open(&old).unwrap().set_modified(then).unwrap();
+        let new = ctx.spill("new").unwrap();
+        assert!(!old.exists() && recent.exists() && new.exists());
+    }
 
     #[test]
     fn paths_cannot_escape_unnoticed() {

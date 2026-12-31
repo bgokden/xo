@@ -87,6 +87,12 @@ const GROUPS: [&str; 11] = ["compose", "exec", "image", "issue", "mod", "pip", "
 /// Programs that run whatever comes after them.
 const RUNS_OTHERS: [&str; 9] = ["bash", "doas", "env", "nohup", "sh", "sudo", "time", "xargs", "zsh"];
 
+/// Programs that run a script. Allowing one script does not allow all of them.
+const INTERPRETERS: [&str; 9] = ["bun", "deno", "lua", "node", "perl", "php", "python", "python3", "ruby"];
+
+/// What `find` can do beside finding.
+const FIND_ACTS: [&str; 8] = ["-delete", "-exec", "-execdir", "-fls", "-fprint", "-fprint0", "-fprintf", "-ok"];
+
 fn is_simple(command: &str) -> bool {
     command.chars().all(|ch| ch.is_alphanumeric() || " _-./:=,@+%".contains(ch))
 }
@@ -99,8 +105,15 @@ fn approval_key(command: &str) -> String {
     let mut words = c.split_whitespace();
     let Some(prog) = words.next().filter(|p| is_simple(c) && !p.contains('=')) else { return exact };
     let name = prog.rsplit('/').next().unwrap_or(prog);
-    if RUNS_OTHERS.contains(&name) {
+    if RUNS_OTHERS.contains(&name) || (name == "find" && c.split_whitespace().any(|w| FIND_ACTS.contains(&w))) {
         return exact;
+    }
+    if INTERPRETERS.contains(&name) && !BY_SUBCOMMAND.contains(&name) {
+        return match (words.next(), words.next()) {
+            (Some("-m"), Some(module)) if !module.starts_with('-') => format!("bash:{prog} -m {module}"),
+            (Some(script), _) if !script.starts_with('-') => format!("bash:{prog} {script}"),
+            _ => exact,
+        };
     }
     if !BY_SUBCOMMAND.contains(&name) {
         return format!("bash:{prog}");
@@ -167,17 +180,22 @@ impl Tool for Bash {
     }
 }
 
-/// Run a command and describe how it ended.
-async fn finish(cmd: &mut Command, args: &Value, ctx: &Ctx) -> Result<Output> {
-    let secs = opt_usize(args, "timeout").unwrap_or(120).clamp(1, 3600);
-    let (ended, text) = exec(cmd, Duration::from_secs(secs as u64)).await?;
-    let mut text = clip_tail(text.trim_end(), ctx.max_output);
+/// `text`, and how the command that printed it ended if that was not well.
+pub fn with_ending(mut text: String, ended: Option<ExitStatus>, secs: usize) -> String {
     match ended {
         None => text.push_str(&format!("\n[killed after {secs}s timeout]")),
         Some(s) if !s.success() => text.push_str(&format!("\n[{s}]")),
         Some(_) if text.is_empty() => text.push_str("[no output]"),
         Some(_) => {}
     }
+    text
+}
+
+/// Run a command and describe how it ended.
+async fn finish(cmd: &mut Command, args: &Value, ctx: &Ctx) -> Result<Output> {
+    let secs = opt_usize(args, "timeout").unwrap_or(120).clamp(1, 3600);
+    let (ended, text) = exec(cmd, Duration::from_secs(secs as u64)).await?;
+    let text = with_ending(clip_tail(text.trim_end(), ctx.max_output), ended, secs);
     let status = match ended.map(|s| (s.success(), s.code())) {
         Some((true, _)) => Status::Fine,
         Some((_, Some(126 | 127))) => Status::Unusable,
@@ -204,6 +222,12 @@ mod tests {
             assert!(!covers("bash:cargo", key), "{key}");
         }
         assert_eq!(approval_key("brew info jq"), "bash:brew info");
+        assert_eq!(approval_key("python3 tests/run.py --all"), "bash:python3 tests/run.py");
+        assert_eq!(approval_key("python3 -m pytest -q"), "bash:python3 -m pytest");
+        assert_eq!(approval_key("node -e x"), "bash:node -e x");
+        assert!(covers("bash:python3", "bash:python3 -m pytest"), "as the user wrote it");
+        assert_eq!(approval_key("find . -name x"), "bash:find");
+        assert_eq!(approval_key("find . -name x -delete"), "bash:find . -name x -delete");
         assert_eq!(approval_key("/usr/bin/git push origin"), "bash:/usr/bin/git push");
         assert_eq!(approval_key("git -c a.b=c log"), "bash:git -c a.b=c log");
         for c in ["cargo test && rm -rf x", "cargo $(x)", "cargo a\nrm b", "X=1 cargo", "ls > f", "ls ~"] {

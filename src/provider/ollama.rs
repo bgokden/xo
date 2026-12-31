@@ -97,7 +97,7 @@ impl Provider for Ollama {
         })
         .await?;
         if !done {
-            bail!("Ollama closed the stream before finishing");
+            return Err(CutOff.into());
         }
         Ok(reply)
     }

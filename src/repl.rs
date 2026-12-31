@@ -11,8 +11,10 @@ use crate::tools;
 use crate::ui::Opened;
 use crate::window::{self, Command};
 use anyhow::{Context, Result, bail};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 const HELP: &str = "\
@@ -115,13 +117,29 @@ pub async fn run(setup: Setup, session: Session, saved: Saved, loaded: Vec<Strin
     let _ = std::fs::create_dir_all(config::data_dir());
     let history = config::data_dir().join("history");
     let window = tokio::spawn(window::run_window(screen.clone(), r.setup.ctx.cwd.clone(), history, tx));
-    while let Some(c) = commands.recv().await {
-        match c {
-            Command::End => break,
-            Command::Interrupt => r.interrupt(),
-            Command::Line(line) => {
-                if let Err(e) = r.line(line.trim()).await {
-                    screen.error(&format!("{e:#}"));
+    let mut later = VecDeque::new();
+    let killed = crate::killed();
+    tokio::pin!(killed);
+    loop {
+        let next = match later.pop_front() {
+            Some(c) => Some(c),
+            None => tokio::select! { c = commands.recv() => c, _ = &mut killed => None },
+        };
+        match next {
+            None | Some(Command::End) => break,
+            Some(Command::Interrupt) => r.interrupt(),
+            Some(Command::Line(line)) => {
+                let line = line.trim();
+                let work = r.line(line);
+                let done = tokio::select! {
+                    done = attend(work, &mut commands, &mut later, line.starts_with('!')) => done,
+                    _ = &mut killed => Attended::End,
+                };
+                match done {
+                    Attended::Done(Ok(())) => {}
+                    Attended::Done(Err(e)) => screen.error(&format!("{e:#}")),
+                    Attended::Stopped => screen.notice("stopped the command"),
+                    Attended::End => break,
                 }
             }
         }
@@ -131,8 +149,36 @@ pub async fn run(setup: Setup, session: Session, saved: Saved, loaded: Vec<Strin
     println!("{}", screen.transcript().trim());
     r.team.dismiss();
     // Let the cancelled tasks end their child processes.
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     shown.context("the window crashed")?
+}
+
+enum Attended<T> {
+    Done(T),
+    /// The user did not want to wait any longer.
+    Stopped,
+    /// The user is leaving.
+    End,
+}
+
+/// Do `work` while the user can still leave and, if it is `stoppable`, stop it. Everything else has to wait.
+async fn attend<T>(
+    work: impl Future<Output = T>,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+    later: &mut VecDeque<Command>,
+    stoppable: bool,
+) -> Attended<T> {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            done = &mut work => return Attended::Done(done),
+            c = commands.recv() => match c {
+                None | Some(Command::End) => return Attended::End,
+                Some(Command::Interrupt) if stoppable => return Attended::Stopped,
+                Some(c) => later.push_back(c),
+            },
+        }
+    }
 }
 
 impl Repl {
@@ -168,9 +214,20 @@ impl Repl {
     async fn shell(&mut self, cmd: &str) -> Result<()> {
         let mut c = tokio::process::Command::new("bash");
         c.arg("-c").arg(cmd).current_dir(&self.setup.ctx.cwd);
-        let (_, text) = tools::exec(&mut c, std::time::Duration::from_secs(120)).await?;
-        self.setup.screen.info(text.trim_end());
-        self.shared += &format!("I ran `{cmd}`:\n{}\n\n", tools::clip_tail(&text, 10_000));
+        // The user can stop it, so it may take long.
+        const LIMIT: usize = 3600;
+        let run = tools::exec(&mut c, Duration::from_secs(LIMIT as u64));
+        tokio::pin!(run);
+        let (ended, text) = tokio::select! {
+            done = &mut run => done?,
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                self.setup.screen.info("running; Ctrl-C stops it");
+                run.await?
+            }
+        };
+        let show = |max| tools::with_ending(tools::clip_tail(text.trim_end(), max), ended, LIMIT);
+        self.setup.screen.info(&show(usize::MAX));
+        self.shared += &format!("I ran `{cmd}`:\n{}\n\n", show(10_000));
         Ok(())
     }
 
@@ -393,7 +450,25 @@ impl Repl {
 
 #[cfg(test)]
 mod tests {
-    use super::slash_command;
+    use super::*;
+
+    #[tokio::test]
+    async fn a_command_can_be_stopped_and_nothing_gets_lost() {
+        let (tx, mut commands) = mpsc::unbounded_channel();
+        let mut later = VecDeque::new();
+        let forever = std::future::pending::<()>;
+        tx.send(Command::Line("next".into())).ok();
+        tx.send(Command::Interrupt).ok();
+        assert!(matches!(attend(forever(), &mut commands, &mut later, true).await, Attended::Stopped));
+        assert!(matches!(later.pop_front(), Some(Command::Line(l)) if l == "next") && later.is_empty());
+        // What cannot be stopped leaves the interruption for afterwards.
+        tx.send(Command::Interrupt).ok();
+        let quick = tokio::time::sleep(Duration::from_millis(50));
+        assert!(matches!(attend(quick, &mut commands, &mut later, false).await, Attended::Done(())));
+        assert!(matches!(later.pop_front(), Some(Command::Interrupt)));
+        tx.send(Command::End).ok();
+        assert!(matches!(attend(forever(), &mut commands, &mut later, false).await, Attended::End));
+    }
 
     #[test]
     fn tells_commands_from_paths() {

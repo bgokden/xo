@@ -28,10 +28,31 @@ pub struct Session {
     file: Option<File>,
 }
 
+/// Names a file system surely accepts, with room for the hash.
+const MAX_NAME: usize = 200;
+/// In a project's folder, says which project it is.
+const PROJECT: &str = "project";
+
+/// The folder of the project in `cwd`. Its name is readable, so two projects can have the same one, such as `a-b` and
+/// `a/b`. The second gets a name of its own.
 fn dir_for(base: &Path, cwd: &Path) -> PathBuf {
     let slug: String =
         cwd.to_string_lossy().chars().map(|c| if c.is_alphanumeric() || c == '.' { c } else { '-' }).collect();
-    base.join("sessions").join(slug.trim_start_matches('-'))
+    let slug = slug.trim_start_matches('-');
+    let dir = base.join("sessions").join(slug);
+    let taken = || std::fs::read(dir.join(PROJECT)).is_ok_and(|p| p != cwd.as_os_str().as_encoded_bytes());
+    if slug.len() <= MAX_NAME && !taken() {
+        return dir;
+    }
+    // FNV-1a, because it gives the same result in every version of xo.
+    let add = |h: u64, b: &u8| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3);
+    let hash = cwd.as_os_str().as_encoded_bytes().iter().fold(0xcbf2_9ce4_8422_2325, add);
+    let start: String = slug.chars().take(MAX_NAME / 4).collect();
+    base.join("sessions").join(format!("{start}-{hash:016x}"))
+}
+
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }
 
 /// A crash can leave half a character at the end, which must not cost the rest.
@@ -44,7 +65,12 @@ impl Session {
     /// The file is only created once something is recorded.
     pub fn create(base: &Path, cwd: &Path) -> Self {
         let ms = std::time::UNIX_EPOCH.elapsed().map(|d| d.as_millis()).unwrap_or(0);
-        Self { path: dir_for(base, cwd).join(format!("{ms:015}-{}.jsonl", std::process::id())), file: None }
+        let dir = dir_for(base, cwd);
+        // Without this mark, nothing is lost as long as no other project has the same name.
+        if private_dir(&dir).is_ok() && !dir.join(PROJECT).exists() {
+            let _ = std::fs::write(dir.join(PROJECT), cwd.as_os_str().as_encoded_bytes());
+        }
+        Self { path: dir.join(format!("{ms:015}-{}.jsonl", std::process::id())), file: None }
     }
 
     /// A transcript at a given place.
@@ -66,8 +92,11 @@ impl Session {
         })
     }
 
+    /// The conversation that was used last, which may have begun before others.
     pub fn latest(base: &Path, cwd: &Path) -> Option<PathBuf> {
-        Self::all(&dir_for(base, cwd)).into_iter().next()
+        let used = |p: &PathBuf| p.metadata().and_then(|m| m.modified()).ok();
+        // The first of equals is the one that began last.
+        Self::all(&dir_for(base, cwd)).into_iter().rev().max_by_key(used)
     }
 
     /// The conversations in a project's folder, the latest first.
@@ -119,7 +148,7 @@ impl Session {
         if self.file.is_none() {
             // Transcripts can contain secrets from files, so keep them private.
             if let Some(dir) = self.path.parent() {
-                std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+                private_dir(dir)?;
             }
             self.file = Some(OpenOptions::new().create(true).append(true).mode(0o600).open(&self.path)?);
         }
@@ -158,5 +187,35 @@ mod tests {
         assert_eq!((m.summary.as_str(), &m.window[..]), ("summary", &[Message::new("assistant", "new")][..]));
         s.append(&Message::new("assistant", "x")).unwrap();
         assert_eq!(Session::open(path).unwrap().1.window.len(), 2);
+    }
+
+    #[test]
+    fn projects_with_similar_paths_do_not_share_a_folder() {
+        let base = tempfile::tempdir().unwrap();
+        let folder = |cwd: &str| Session::create(base.path(), Path::new(cwd)).path.parent().unwrap().to_path_buf();
+        let (one, other) = (folder("/work/my-app"), folder("/work/my/app"));
+        assert_ne!(one, other);
+        assert_eq!((folder("/work/my-app"), folder("/work/my/app")), (one.clone(), other), "they stay the same");
+        assert!(one.ends_with("work-my-app"), "{}", one.display());
+        // A folder from before there was a mark belongs to the project that asks for it first.
+        let old = base.path().join("sessions/work-old");
+        std::fs::create_dir_all(&old).unwrap();
+        assert_eq!(folder("/work/old"), old);
+        let deep = folder(&"/very-long".repeat(60));
+        assert!(deep.is_dir() && deep.file_name().unwrap().len() < 100);
+    }
+
+    #[test]
+    fn continues_what_was_used_last() {
+        let base = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/a/b");
+        let folder = Session::create(base.path(), cwd).path.parent().unwrap().to_path_buf();
+        for (name, minutes) in [("001-1.jsonl", 1), ("002-1.jsonl", 9), ("003-1.jsonl", 5)] {
+            let mut s = Session::at(folder.join(name));
+            s.append(&Message::new("user", "x")).unwrap();
+            let then = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * minutes);
+            s.file.unwrap().set_modified(then).unwrap();
+        }
+        assert!(Session::latest(base.path(), cwd).unwrap().ends_with("001-1.jsonl"));
     }
 }

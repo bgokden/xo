@@ -632,6 +632,7 @@ impl Agent {
     pub async fn ask_json_with(&self, talk: &[Message], schema: &Value, deep: bool) -> Result<Value> {
         let mut messages = self.request_messages(0, talk);
         let mut enforce = Some(schema);
+        let mut retries = 0;
         loop {
             let req = Request {
                 model: &self.target.model,
@@ -651,6 +652,10 @@ impl Agent {
                     if let Some(last) = messages.last_mut() {
                         last.content += &format!("\n\nReply with nothing but JSON that follows this schema:\n{schema}");
                     }
+                }
+                Err(e) if is_transient(&e) && retries < MAX_RETRIES => {
+                    retries += 1;
+                    tokio::time::sleep(Duration::from_secs(1 << retries)).await;
                 }
                 Err(e) => return Err(e),
             }
