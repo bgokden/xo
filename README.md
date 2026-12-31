@@ -1,6 +1,6 @@
 # xo: your second-in-command for code
 
-**xo** is a coding agent for the terminal, built for open-weight models. It is your executive officer: you give the orders; it organizes the work, checks it and reports back.
+**xo** is a coding agent built for open-weight models. It is your executive officer: you give the orders; it organizes the work, checks it and reports back.
 
 Open models are good at writing code, but the smaller ones lose track, forget instructions and report work that they have not done. So xo does not rely on their word:
 
