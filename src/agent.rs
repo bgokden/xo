@@ -381,7 +381,7 @@ impl Agent {
             let mut reply = match reply {
                 Ok(r) => r,
                 Err(e) => {
-                    let less = if is_too_long(&e) { self.shrink_further(shrink, &sent) } else { None };
+                    let less = if is_too_long(&e) { self.shrink_further(shrink, &sent, &[]) } else { None };
                     if let Some(less) = less {
                         shrink = less;
                         ui.notice("the backend says the request is too long; sending less");
@@ -647,10 +647,14 @@ impl Agent {
 
     /// `deep`: worth thinking about, even if the model normally does not.
     pub async fn ask_json_with(&self, talk: &[Message], schema: &Value, deep: bool) -> Result<Value> {
-        let mut messages = self.request_messages(0, talk);
         let mut enforce = Some(schema);
-        let mut retries = 0;
+        let (mut retries, mut shrink) = (0, 0);
         loop {
+            let sent = self.request_messages(shrink, talk);
+            let mut messages = sent.clone();
+            if let (None, Some(last)) = (enforce, messages.last_mut()) {
+                last.content += &format!("\n\nReply with nothing but JSON that follows this schema:\n{schema}");
+            }
             let req = Request {
                 model: &self.target.model,
                 system: &self.system,
@@ -663,13 +667,9 @@ impl Agent {
             };
             match self.target.provider.chat(req, &mut |_| {}).await {
                 Ok(reply) => return json_in(&reply.message.content).context("the reply was not valid JSON"),
+                Err(e) if is_too_long(&e) => shrink = self.shrink_further(shrink, &sent, talk).ok_or(e)?,
                 // Not every hosted model supports schemas. Describing it often works too.
-                Err(e) if enforce.is_some() && is_rejection(&e) => {
-                    enforce = None;
-                    if let Some(last) = messages.last_mut() {
-                        last.content += &format!("\n\nReply with nothing but JSON that follows this schema:\n{schema}");
-                    }
-                }
+                Err(e) if enforce.is_some() && is_rejection(&e) => enforce = None,
                 Err(e) if is_transient(&e) && retries < MAX_RETRIES => {
                     retries += 1;
                     tokio::time::sleep(Duration::from_secs(1 << retries)).await;
@@ -789,9 +789,9 @@ impl Agent {
 
     /// The next `shrink` that makes a request smaller than `sent`, if any does.
     /// Sending the same again would only fail again.
-    fn shrink_further(&self, shrink: u32, sent: &[Message]) -> Option<u32> {
+    fn shrink_further(&self, shrink: u32, sent: &[Message], extra: &[Message]) -> Option<u32> {
         let size = |m: &[Message]| m.iter().map(Message::est_tokens).sum::<usize>();
-        (shrink + 1..=MAX_SHRINK).find(|s| size(&self.request_messages(*s, &[])) < size(sent))
+        (shrink + 1..=MAX_SHRINK).find(|s| size(&self.request_messages(*s, extra)) < size(sent))
     }
 
     /// Learn how dense this text really is. Only ever errs towards caution.
@@ -1117,6 +1117,20 @@ mod tests {
         assert!(told(2).contains("arguments for `edit`"), "{}", told(2));
         assert!(!told(4).contains("arguments for"), "several tools take just a path: {}", told(4));
         assert!(told(6).starts_with("Error") && !told(6).contains("arguments for"), "{}", told(6));
+    }
+
+    #[tokio::test]
+    async fn a_question_that_is_too_long_is_shortened() {
+        for no_schema in [false, true] {
+            let forms = Mutex::new([json!({"ok": 1})].into());
+            let script = Arc::new(Script { max_tokens: 6000, no_schema, forms, ..Default::default() });
+            let (_d, mut a) = solo(vec![]);
+            a.target.provider = script.clone();
+            let ask = [Message::new("user", "word ".repeat(9000) + "Is it right?")];
+            let schema = json!({"type": "object", "properties": {"ok": {"type": "integer"}}});
+            assert_eq!(a.ask_json(&ask, &schema).await.unwrap(), json!({"ok": 1}));
+            assert!(script.asked.lock().unwrap()[0].contains("Is it right?"), "the question itself stays");
+        }
     }
 
     #[tokio::test]

@@ -183,6 +183,12 @@ fn ollama_url(host: Option<&str>) -> String {
         return host.to_string();
     }
     let host = host.replace("0.0.0.0", "127.0.0.1");
+    // An IPv6 address needs brackets next to a port.
+    if let Ok(address) = host.trim_matches(['[', ']']).parse::<std::net::Ipv6Addr>() {
+        let address = if address.is_unspecified() { std::net::Ipv6Addr::LOCALHOST } else { address };
+        return format!("http://[{address}]:11434");
+    }
+    let host = host.replace("[::]:", "[::1]:");
     if host.contains(':') { format!("http://{host}") } else { format!("http://{host}:11434") }
 }
 
@@ -234,6 +240,10 @@ mod tests {
         assert_eq!(ollama_url(Some("0.0.0.0")), "http://127.0.0.1:11434");
         assert_eq!(ollama_url(Some("box:9000")), "http://box:9000");
         assert_eq!(ollama_url(Some("https://o.example")), "https://o.example");
+        assert_eq!(ollama_url(Some("::1")), "http://[::1]:11434");
+        assert_eq!(ollama_url(Some("[::]")), "http://[::1]:11434");
+        assert_eq!(ollama_url(Some("[::]:9000")), "http://[::1]:9000");
+        assert_eq!(ollama_url(Some("[fe80::2]:9000")), "http://[fe80::2]:9000");
     }
 
     #[test]
