@@ -42,6 +42,8 @@ struct Undone {
 
 #[derive(Default)]
 struct Log {
+    /// Changes whenever work begins or goes on.
+    turn: u64,
     done: Vec<Change>,
     undone: Vec<Undone>,
 }
@@ -355,20 +357,37 @@ impl History {
     pub fn begin(&self, request: &str, before: State) {
         let mut log = self.log();
         log.undone.clear();
+        log.turn += 1;
+        // The one before may have ended without anybody noticing.
+        if let Some(last) = log.done.last_mut() {
+            last.after.get_or_insert_with(|| before.clone());
+        }
         log.done.push(Change { request: request.into(), before, after: None });
     }
 
     /// Work on the latest request goes on.
     pub fn reopen(&self) {
-        if let Some(c) = self.log().done.last_mut() {
+        let mut log = self.log();
+        log.turn += 1;
+        if let Some(c) = log.done.last_mut() {
             c.after = None;
         }
     }
 
+    #[cfg(test)]
+    pub fn is_closed(&self) -> bool {
+        self.log().done.last().is_some_and(|c| c.after.is_some())
+    }
+
     /// Nobody works on the latest request any more. Later changes are the user's.
     pub async fn close(&self) {
+        let turn = self.log().turn;
         let now = self.save().await.ok();
-        if let Some(c) = self.log().done.last_mut() {
+        let mut log = self.log();
+        // New work may have begun while this was saved.
+        if log.turn == turn
+            && let Some(c) = log.done.last_mut()
+        {
             c.after = now;
         }
     }

@@ -270,3 +270,7 @@ pub fn build(cwd: &Path, max_bytes: usize) -> (String, Vec<String>) {
     out.extend(files.iter().map(|(_, text)| text.as_str()));
     (out, files.into_iter().map(|(name, _)| name).collect())
 }
+
+/// Comes before the next message after the user interrupted the interface agent.
+pub const INTERRUPTED: &str = "[System] The user interrupted you. Do not carry out what they said before that and \
+    what was not passed on yet, unless they ask for it again.\n\n";

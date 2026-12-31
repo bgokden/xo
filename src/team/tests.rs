@@ -1001,3 +1001,118 @@ async fn undone_work_is_not_a_success() {
     o.team.user_says("fix it");
     assert!(!o.settled().await);
 }
+
+#[tokio::test]
+async fn what_the_user_does_after_a_stop_is_theirs() {
+    let worker = vec![run("echo agent > a.txt; echo x > made.txt"), run("sleep 20")];
+    let o = direct(vec![forward(), say("ok"), say("done")], vec![], worker);
+    let (put, get) = (
+        |f: &str, s: &str| std::fs::write(o.cwd.join(f), s).unwrap(),
+        |f: &str| std::fs::read_to_string(o.cwd.join(f)).unwrap_or_default(),
+    );
+    put("a.txt", "old");
+    put("mine.txt", "v1");
+    o.team.user_says("go");
+    until(|| o.cwd.join("made.txt").exists() && o.team.running() == 1).await;
+    o.team.stop();
+    until(|| o.team.history.is_closed()).await;
+    put("notes.txt", "mine");
+    put("mine.txt", "v2");
+    let text = o.team.undo(false, false).await.unwrap();
+    assert_eq!((get("notes.txt").as_str(), get("mine.txt").as_str()), ("mine", "v2"), "{text}");
+    assert_eq!((get("a.txt").as_str(), o.cwd.join("made.txt").exists()), ("old", false), "{text}");
+}
+
+#[tokio::test]
+async fn an_interrupted_request_is_not_carried_out() {
+    let interface = Script {
+        replies: Mutex::new(vec![say("too late"), say("noted"), forward(), say("ok"), say("done")].into()),
+        delay: Duration::from_millis(300),
+        ..Default::default()
+    };
+    interface.forms.lock().unwrap().push_back(json!({"next": "pass_on"}));
+    let worker = vec![run("ls"), say("listed")];
+    let o = office_that_allows(false, true, interface, scripted(vec![], vec![]), worker, 0);
+    o.team.user_says("delete precious.txt");
+    until(|| !seen(&o.interface).is_empty()).await;
+    o.team.interrupt_interface();
+    until(|| o.team.board().interrupted).await;
+    // Something else makes the interface agent take a turn.
+    o.team.to_interface.send("[Message from the manager]\nAn earlier job is finished.");
+    assert!(o.settled().await && seen(&o.worker).is_empty());
+    assert!(seen(&o.interface)[1].contains("The user interrupted you"), "{:?}", seen(&o.interface));
+    o.team.user_says("list the files");
+    assert!(o.settled().await);
+    let told = &seen(&o.worker)[0];
+    assert!(told.contains("list the files") && !told.contains("precious"), "{told}");
+}
+
+#[tokio::test]
+async fn an_interruption_keeps_messages_that_nobody_has_read() {
+    let o = office(vec![], vec![], vec![], 0);
+    let (to, mut inbox) = channel(&o.team.activity);
+    o.team.board().said = vec!["first".into(), "second".into()];
+    to.send("second");
+    o.team.forget_interrupted(&mut inbox);
+    let b = o.team.board();
+    assert!(b.said == ["second"] && b.unsettled);
+}
+
+#[tokio::test]
+async fn failing_tests_count_whatever_they_print() {
+    for word in ["some assertion failed", "setFilePermissions failed", "operation not permitted"] {
+        for check in [false, true] {
+            let command = format!("echo {word}; exit 1");
+            let mut worker = vec![change(), run(&command)];
+            let mut step = json!({"key": "x", "task": "X"});
+            if check {
+                worker.pop();
+                step["check"] = json!(command);
+            }
+            worker.extend(vec![say("all done"); 4]);
+            let plan = scripted(vec![add(json!([step])), say("a"), say("b"), say("c")], vec![]);
+            let o = office_that_allows(
+                true,
+                false,
+                scripted(vec![forward(), say("ok"), say("done")], vec![]),
+                plan,
+                worker,
+                0,
+            );
+            o.team.setup.shared.permissions.auto.store(true, std::sync::atomic::Ordering::Relaxed);
+            o.team.user_says("go");
+            let ok = o.settled().await;
+            assert!(!ok && seen(&o.manager)[1].contains("x (FAILED)"), "{word} {check}: {}", seen(&o.manager)[1]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_resumed_plan_knows_what_the_user_said() {
+    let steps = json!([{"key": "one", "task": "make one"}, {"key": "two", "task": "make two", "after": ["one"]}]);
+    let o = office(vec![forward(), say("ok")], vec![add(steps), say("done")], vec![run("sleep 9")], 0);
+    o.team.user_says("never touch b.txt");
+    until(|| o.team.running() == 1 && !seen(&o.worker).is_empty()).await;
+    o.team.dismiss();
+    let (_, saved) = Saved::open(o.records.with_extension("jsonl")).unwrap();
+    assert_eq!(saved.words.request, "never touch b.txt");
+    assert!(saved.words.asked.contains("please do it") && saved.words.asked.contains("never touch b.txt"));
+    let team = Team::start(o.team.setup.clone(), Session::at(o.cwd.join("../again.jsonl")), saved);
+    let b = team.board();
+    assert!(b.plan.worker_prompt(b.plan.get("one").unwrap(), &b.request).contains("never touch b.txt"));
+}
+
+#[tokio::test]
+async fn a_long_report_does_not_hide_what_the_tools_show() {
+    let long = say(&"I did it and all tests pass. ".repeat(200));
+    let (ok, _, report) = one_step(vec![change(), run("echo BOOM; exit 3"), long.clone(), long.clone(), long]).await;
+    for part in ["BOOM", "Commands run: `echo BOOM; exit 3` (failed)", "Files changed: a.txt", "I did it"] {
+        assert!(!ok && report.contains(part), "{part}: {report}");
+    }
+}
+
+#[tokio::test]
+async fn a_failure_in_bold_is_a_failure() {
+    let (ok, _, report) = one_step(vec![say("**FAILED**: no such file")]).await;
+    assert!(!ok && report.contains("FAILED: no such file"), "{report}");
+}

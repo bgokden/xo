@@ -57,39 +57,110 @@ pub async fn exec(cmd: &mut Command, timeout: Duration) -> Result<(Option<ExitSt
 }
 
 /// Programs whose subcommands range from harmless to destructive.
-const BY_SUBCOMMAND: [&str; 21] = [
+const BY_SUBCOMMAND: [&str; 25] = [
     "brew",
     "bun",
     "bunx",
     "cargo",
+    "deno",
     "docker",
+    "dotnet",
     "gh",
     "git",
     "go",
-    "just",
+    "helm",
     "kubectl",
-    "make",
     "npm",
     "npx",
     "pip",
     "pip3",
+    "pipenv",
     "pnpm",
     "podman",
+    "poetry",
     "uv",
     "uvx",
     "yarn",
+    "systemctl",
     "terraform",
 ];
 
 /// Subcommands that only say what kind of thing the next word is, such as `npm run test` and `gh pr merge`.
-const GROUPS: [&str; 11] = ["compose", "exec", "image", "issue", "mod", "pip", "pr", "release", "repo", "run", "tool"];
+const GROUPS: [&str; 11] = ["exec", "image", "issue", "mod", "pip", "pr", "release", "repo", "run", "task", "tool"];
 
-/// Programs that run whatever comes after them.
-const RUNS_OTHERS: [&str; 9] = ["bash", "doas", "env", "nohup", "sh", "sudo", "time", "xargs", "zsh"];
+/// Programs that run whatever comes after them, here or on another machine, or whose next words change everything.
+const WORD_FOR_WORD: [&str; 35] = [
+    ".",
+    "aws",
+    "az",
+    "bash",
+    "builtin",
+    "caffeinate",
+    "chroot",
+    "csh",
+    "dash",
+    "doas",
+    "env",
+    "eval",
+    "exec",
+    "fish",
+    "flock",
+    "gcloud",
+    "gtimeout",
+    "ksh",
+    "nohup",
+    "osascript",
+    "parallel",
+    "script",
+    "setsid",
+    "sh",
+    "source",
+    "ssh",
+    "stdbuf",
+    "strace",
+    "su",
+    "sudo",
+    "tcsh",
+    "time",
+    "watch",
+    "xargs",
+    "zsh",
+];
+
+/// Build tools that take any number of targets, one of which could be `publish`.
+const TARGETS: [&str; 9] = ["gmake", "gradle", "gradlew", "just", "make", "mvn", "mvnw", "ninja", "rake"];
+
+/// What runs another program, which then decides what "always" covers.
+const WRAPPERS: [&[&str]; 16] = [
+    &["bunx"],
+    &["command"],
+    &["nice"],
+    &["npx"],
+    &["uvx"],
+    &["timeout"],
+    &["bun", "x"],
+    &["npm", "exec"],
+    &["npm", "x"],
+    &["pipenv", "run"],
+    &["pnpm", "dlx"],
+    &["pnpm", "exec"],
+    &["poetry", "run"],
+    &["uv", "run"],
+    &["yarn", "dlx"],
+    &["yarn", "exec"],
+];
+
+/// Subcommands that run something in a container, or whatever is configured.
+const RUNS_INSIDE: [(&str, &[&str]); 4] = [
+    ("docker", &["compose", "exec", "run"]),
+    ("git", &["bisect", "config", "submodule"]),
+    ("kubectl", &["exec", "run"]),
+    ("podman", &["compose", "exec", "run"]),
+];
 
 /// Programs that run a script. Allowing one script does not allow all of them.
 /// Their names can end in a version, such as `python3.12`.
-const INTERPRETERS: [&str; 8] = ["bun", "deno", "lua", "node", "perl", "php", "python", "ruby"];
+const INTERPRETERS: [&str; 10] = ["bun", "deno", "lua", "node", "perl", "php", "python", "ruby", "ts-node", "tsx"];
 
 /// What `find` can do beside finding.
 const FIND_ACTS: [&str; 9] =
@@ -107,7 +178,22 @@ fn approval_key(command: &str) -> String {
     let mut words = c.split_whitespace();
     let Some(prog) = words.next().filter(|p| is_simple(c) && !p.contains('=')) else { return exact };
     let name = prog.rsplit('/').next().unwrap_or(prog);
-    if RUNS_OTHERS.contains(&name) || (name == "find" && c.split_whitespace().any(|w| FIND_ACTS.contains(&w))) {
+    let all: Vec<&str> = c.split_whitespace().collect();
+    if let Some(wrapper) = WRAPPERS.iter().find(|w| w[0] == name && all[1..].starts_with(&w[1..])) {
+        let own = wrapper.len() + usize::from(name == "timeout");
+        let Some(first) = all.get(own).filter(|_| !all[1..own].iter().any(|w| w.starts_with('-'))) else {
+            return exact;
+        };
+        let inner = approval_key(&all[own..].join(" "));
+        return match first.starts_with('-') {
+            true => exact,
+            false => format!("bash:{} {}", all[..own].join(" "), inner.trim_start_matches("bash:")),
+        };
+    }
+    if TARGETS.contains(&name) && all.len() > 2 {
+        return exact;
+    }
+    if WORD_FOR_WORD.contains(&name) || (name == "find" && c.split_whitespace().any(|w| FIND_ACTS.contains(&w))) {
         return exact;
     }
     let unversioned = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
@@ -118,12 +204,13 @@ fn approval_key(command: &str) -> String {
             _ => exact,
         };
     }
-    if !BY_SUBCOMMAND.contains(&name) {
+    if !BY_SUBCOMMAND.contains(&name) && !TARGETS.contains(&name) {
         return format!("bash:{prog}");
     }
     // Flags before the subcommand can change what it does.
     let mut plain = || words.next().filter(|w| !w.starts_with(['-', '+']));
     match plain() {
+        Some(sub) if RUNS_INSIDE.iter().any(|(p, subs)| *p == name && subs.contains(&sub)) => exact,
         Some(sub) if GROUPS.contains(&sub) => plain().map_or(exact, |next| format!("bash:{prog} {sub} {next}")),
         Some(sub) => format!("bash:{prog} {sub}"),
         None => exact,
@@ -252,6 +339,34 @@ mod tests {
             ("python3.12 a.py", "python3.12 b.py", false),
             ("python3 -m pytest", "python3 -m pip install x", false),
             ("node a.js", "node b.js", false),
+            ("timeout 60 cargo test", "timeout 60 cargo test --all", true),
+            ("timeout 60 cargo test", "timeout 60 rm -rf src", false),
+            ("timeout -k 5 60 ls", "timeout -k 5 60 rm x", false),
+            ("nice cargo test", "nice rm x", false),
+            ("command ls", "command rm x", false),
+            ("exec ls", "exec rm x", false),
+            ("source a.sh", "source b.sh", false),
+            (". a.sh", ". b.sh", false),
+            ("dash a.sh", "dash b.sh", false),
+            ("ssh host ls", "ssh host rm x", false),
+            ("deno run a.ts", "deno run b.ts", false),
+            ("deno run a.ts", "deno run -A a.ts", false),
+            ("uv run pytest", "uv run pytest -q", true),
+            ("uv run python a.py", "uv run python b.py", false),
+            ("uv run --with x a", "uv run --with x b", false),
+            ("poetry run pytest", "poetry run rm x", false),
+            ("poetry run pytest", "poetry publish", false),
+            ("npx tsx a.ts", "npx tsx b.ts", false),
+            ("npx eslint src", "npx eslint tests", true),
+            ("npm exec eslint", "npm exec rimraf", false),
+            ("docker exec c ls", "docker exec c rm -rf /data", false),
+            ("docker compose up", "docker compose exec c rm x", false),
+            ("docker ps", "docker ps -a", true),
+            ("make test", "make test publish", false),
+            ("make test", "make test", true),
+            ("./gradlew test", "./gradlew publish", false),
+            ("mvn test", "mvn deploy", false),
+            ("git status", "git submodule foreach ls", false),
         ] {
             assert_eq!(approval_key(approved) == approval_key(later), fine, "{approved} -> {later}");
         }

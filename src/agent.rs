@@ -544,7 +544,7 @@ impl Agent {
         if let Access::Ask { key, mut preview } = access?
             && !self.shared.permissions.allows(&key)
         {
-            let mut printed = String::new();
+            let mut printed = None;
             if let Some(t) = tool.filter(|_| self.shared.permissions.is_auto())
                 && let Some(result) = t.run_confined(args, &self.ctx).await
             {
@@ -554,7 +554,7 @@ impl Agent {
                         let last: Vec<_> = out.lines().rev().take(4).collect();
                         let last = last.into_iter().rev().collect::<Vec<_>>().join("\n");
                         preview += &format!("\nIt failed in the sandbox. Run it again without?\n{last}");
-                        printed = format!("\nIn the sandbox, which has no internet, it printed:\n{out}");
+                        printed = Some(format!("\nIn the sandbox, which has no internet, it printed:\n{out}"));
                     }
                 }
             }
@@ -562,7 +562,15 @@ impl Agent {
             match ui.confirm(&key, &format!("{} {path}\n{preview}", call.name)).await {
                 Answer::Yes => {}
                 Answer::Always => self.shared.permissions.allow(key),
-                Answer::No(why) => return Err(Declined(why + &printed).into()),
+                Answer::No(why) => {
+                    return match printed {
+                        // It did run, and failed. The sandbox may have nothing to do with that.
+                        Some(printed) => {
+                            Ok(Output { text: Declined(why + &printed).to_string(), status: Status::Failed })
+                        }
+                        None => Err(Declined(why).into()),
+                    };
+                }
             }
         }
         match tool {

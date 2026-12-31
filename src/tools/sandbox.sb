@@ -36,6 +36,8 @@
 (allow file-write*
   (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty")
   (literal "/dev/stdout") (literal "/dev/stderr") (subpath "/dev/fd"))
-; Git hooks run later, outside the sandbox.
-(deny file-write* (require-all (subpath (param "PROJECT")) (regex #"/\.[gG][iI][tT](/|$)")))
+; Git hooks run later, outside the sandbox. This counts in temporary folders too, because a folder can be moved.
+(deny file-write* (regex #"/\.[gG][iI][tT](/|$)"))
+; With such a file, a folder can be a repository without `.git`, and its settings can name programs to run.
+(deny file-write* (require-all (regex #"/[hH][eE][aA][dD]$") (require-not (vnode-type DIRECTORY))))
 (deny file-read-data file-write* (subpath (param "CONFIG")) (subpath (param "DATA")))

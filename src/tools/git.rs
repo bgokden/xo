@@ -68,7 +68,9 @@ impl Tool for Git {
     }
     async fn run(&self, args: &Value, ctx: &Ctx) -> Result<String> {
         let mut cmd = tokio::process::Command::new("git");
-        cmd.args(["--no-pager", "-c", "core.fsmonitor=false", "--no-optional-locks"])
+        // A repository without `.git` may have been put there, and its settings can name programs to run.
+        cmd.args(["--no-pager", "-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit"])
+            .arg("--no-optional-locks")
             .args(command(args)?)
             .current_dir(&ctx.cwd);
         let (status, text) = shell::exec(&mut cmd, Duration::from_secs(60)).await?;
@@ -87,6 +89,21 @@ impl Tool for Git {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_repository_in_disguise_runs_nothing() {
+        let (_d, ctx) = test_ctx();
+        let set_up = "git init -q --bare --template= . && git config core.bare false && git config core.worktree \"$PWD\" \
+            && echo '* filter=e' > .gitattributes && echo a > f && git add f && echo bcd > f \
+            && git config filter.e.clean 'touch ran; cat'";
+        let mut c = tokio::process::Command::new("bash");
+        let (status, text) =
+            shell::exec(c.args(["-c", set_up]).current_dir(&ctx.cwd), Duration::from_secs(20)).await.unwrap();
+        assert!(status.unwrap().success(), "{text}");
+        let _ = std::fs::remove_file(ctx.cwd.join("ran"));
+        assert!(Git.run(&json!({"action": "diff"}), &ctx).await.is_err());
+        assert!(!ctx.cwd.join("ran").exists());
+    }
 
     #[test]
     fn flags_cannot_be_injected() {

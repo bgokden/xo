@@ -69,7 +69,10 @@ pub fn bash(command: &str, project: &Path) -> Option<Command> {
 
 /// The start of a command in the macOS sandbox, and its temporary folder.
 fn seatbelt(project: &Path, home: PathBuf) -> Option<(Command, PathBuf)> {
-    if !Path::new(PROGRAM).exists() {
+    let git = project.join(".git");
+    // Without `.git`, the project itself can be a repository.
+    let is_open = if git.symlink_metadata().is_ok() { leads_away(&git) } else { project.join("HEAD").exists() };
+    if is_open || !Path::new(PROGRAM).exists() {
         return None;
     }
     let temp = real(std::env::temp_dir());
@@ -80,6 +83,11 @@ fn seatbelt(project: &Path, home: PathBuf) -> Option<(Command, PathBuf)> {
         ("CONFIG".into(), real(config::config_dir())),
         ("DATA".into(), real(config::data_dir())),
     ];
+    // Another folder could take its place, or it could be changed elsewhere and moved back.
+    for (i, folder) in project.ancestors().enumerate() {
+        rules += &format!("(deny file-write-unlink (literal (param \"KEEP{i}\")))\n");
+        folders.push((format!("KEEP{i}"), folder.to_path_buf()));
+    }
     for (i, folder) in own_programs(&home).into_iter().enumerate() {
         rules += &format!("(allow file-read-data (subpath (param \"PATH{i}\")))\n");
         folders.push((format!("PATH{i}"), folder));
@@ -119,6 +127,17 @@ fn bubblewrap(project: &Path, home: &Path) -> Option<(Command, PathBuf)> {
     Some((c, "/tmp".into()))
 }
 
+/// Whether the repository of this `.git` is somewhere else, under a name that is not protected.
+fn leads_away(git: &Path) -> bool {
+    if git.is_symlink() {
+        return true;
+    }
+    let text = if git.is_file() { std::fs::read_to_string(git).unwrap_or_default() } else { return false };
+    let Some(target) = text.trim().strip_prefix("gitdir:") else { return true };
+    let target = real(git.parent().unwrap_or(git).join(target.trim()));
+    !target.components().any(|c| c.as_os_str() == ".git")
+}
+
 /// How many files are looked at to find the repositories in a project.
 const MAX_ENTRIES: usize = 300_000;
 
@@ -132,7 +151,7 @@ fn repositories(project: &Path) -> Option<Vec<PathBuf>> {
             let kind = entry.file_type().ok()?;
             match entry.file_name() == ".git" {
                 // It leads somewhere else, which would stay open.
-                true if kind.is_symlink() => return None,
+                true if leads_away(&entry.path()) => return None,
                 true => found.push(entry.path()),
                 false if kind.is_dir() => open.push(entry.path()),
                 false => {}
@@ -195,7 +214,12 @@ pub fn available(project: &Path) -> bool {
 /// Whether the output looks as if the sandbox stopped something.
 pub fn blocked(output: &str) -> bool {
     let output = output.to_lowercase();
-    BLOCKED.iter().any(|b| output.contains(b))
+    let is_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    BLOCKED.iter().any(|b| {
+        output.match_indices(b).any(|(at, _)| {
+            !is_word(output[..at].chars().next_back()) && !is_word(output[at + b.len()..].chars().next())
+        })
+    })
 }
 
 #[cfg(test)]
@@ -268,6 +292,55 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path().join("p/.git/hooks")).unwrap().count(), 0);
         let nested = ["er", "other"].map(|n| dir.path().join("p/deep").join(n).join(".git/hooks"));
         assert_eq!(nested.iter().flat_map(std::fs::read_dir).map(|hooks| hooks.count()).collect::<Vec<_>>(), [0]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn repositories_cannot_be_made_or_changed_elsewhere_and_moved() {
+        let dir = project();
+        let p = dir.path().join("p");
+        for command in [
+            "mv \"$PWD\" $t/r",
+            "mv deep/er $t/x && echo x > $t/x/.git/hooks/pre-commit",
+            "mkdir -p $t/y/.git/hooks",
+            "mkdir -p $t/z/git && mv $t/z/git $t/z/.git",
+            "git init -q --bare --template= .",
+            "git init -q --bare --template= $t/bare",
+            "echo x > $t/head && mv $t/head HEAD",
+            "ln -s a HEAD",
+        ] {
+            let (ok, text) = run(dir.path(), &format!("t=$(mktemp -d) && {command}")).await;
+            assert!(!ok, "{command}: {text}");
+        }
+        assert!(p.exists() && !p.join("HEAD").exists());
+        // Only files with that name matter.
+        let (ok, text) = run(dir.path(), "mkdir -p ui/Head && echo x > ui/Head/index.js && echo x > ui/head.js").await;
+        assert!(ok, "{text}");
+        // The project is a repository without `.git`.
+        std::fs::remove_dir_all(p.join(".git")).unwrap();
+        std::fs::write(p.join("HEAD"), "").unwrap();
+        assert!(bash("ls", &p).is_none());
+    }
+
+    #[test]
+    fn only_whole_words_look_blocked() {
+        for text in ["cat: x: Operation not permitted", "Error: EPERM: open", "curl: (6) Could not resolve host: x"] {
+            assert!(blocked(text), "{text}");
+        }
+        for text in ["test setFilePermissions failed", "FilePermissions not found", "SUPERPERMISSION"] {
+            assert!(!blocked(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_repository_with_another_name_is_noticed() {
+        let dir = project();
+        let git = dir.path().join("p/deep/.git");
+        for (target, away) in [("../.git/modules/x", false), ("../data", true)] {
+            std::fs::write(&git, format!("gitdir: {target}\n")).unwrap();
+            assert_eq!(leads_away(&git), away, "{target}");
+        }
+        assert!(!leads_away(&dir.path().join("p/.git")));
     }
 
     #[tokio::test]

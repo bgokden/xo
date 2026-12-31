@@ -120,7 +120,7 @@ pub struct Plan {
 }
 
 const MAX_STEPS: usize = 40;
-const MAX_RESULT: usize = 3000;
+pub const MAX_RESULT: usize = 3000;
 /// Failures after which the same step may not be tried again.
 const MAX_FAILURES: u32 = 3;
 /// The plan is part of every request, so its rendering stays small.

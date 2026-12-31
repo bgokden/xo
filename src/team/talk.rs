@@ -340,10 +340,8 @@ impl Tool for EditPlan {
             let Board { plan, put_off, .. } = &mut *b;
             put_off.retain(|key, _| plan.get(key).is_some());
             b.unplanned = false;
+            team.abort(removed.iter().filter_map(|key| b.workers.remove(key)).collect());
             for key in &removed {
-                if let Some(w) = b.workers.remove(key) {
-                    w.abort();
-                }
                 b.questions.remove(key);
                 b.blocked.remove(key);
             }

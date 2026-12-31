@@ -23,7 +23,7 @@ use crate::notes::{Note, Notes, Source};
 use crate::plan::{Plan, Reach, Size, Status, Step};
 use crate::prompt;
 use crate::recall;
-use crate::session::Session;
+use crate::session::{Session, Words};
 use crate::snapshot::Snapshot;
 use crate::target::Target;
 use crate::tools::{About, Access, Claim, Ctx, Form, Tool, clip_head, clip_tail};
@@ -84,6 +84,8 @@ struct Board {
     before: Option<State>,
     /// The current work has had its second look.
     looked: bool,
+    /// The user interrupted the interface agent, which does not know it yet.
+    interrupted: bool,
     /// The user's latest message has not been passed on or settled otherwise.
     unsettled: bool,
     /// The manager has not dealt with the request yet.
@@ -160,6 +162,7 @@ pub struct Saved {
     pub interface: Memory,
     pub manager: Memory,
     pub plan: Plan,
+    pub words: Words,
 }
 
 impl Saved {
@@ -169,8 +172,10 @@ impl Saved {
         let records = session.records();
         // A session without any work has no manager or plan yet.
         let manager = Session::open(records.join("manager.jsonl")).map(|(_, m)| m).unwrap_or_default();
-        let plan = Session::last_plan(&records.join("plan.jsonl")).unwrap_or_default();
-        Ok((session, Self { interface, manager, plan }))
+        let log = records.join("plan.jsonl");
+        let plan = Session::last_plan(&log).unwrap_or_default();
+        let words = Session::last_words(&log).unwrap_or_default();
+        Ok((session, Self { interface, manager, plan, words }))
     }
 }
 
@@ -187,10 +192,11 @@ impl Team {
         let history = History::new(setup.ctx.cwd.clone(), session.path.parent().unwrap_or(&records));
         let folder = session.path.parent().unwrap_or(&records).to_path_buf();
         let notes = setup.cfg.notes.then(|| Arc::new(Notes::new(setup.ctx.cwd.clone(), &folder)));
+        let Words { request, asked } = saved.words;
         let manager_session = Session::at(records.join("manager.jsonl"));
         let team = Arc::new(Self {
             activity,
-            board: Mutex::new(Board { plan, paused, ..Default::default() }),
+            board: Mutex::new(Board { plan, paused, request, asked, ..Default::default() }),
             plan_log: Mutex::new(Session::at(records.join("plan.jsonl"))),
             records,
             to_interface,
@@ -319,9 +325,20 @@ impl Team {
             ui.doing(None);
             if !finished {
                 ui.notice("stopped");
+                if !is_manager {
+                    self.forget_interrupted(agent.inbox.as_mut().unwrap());
+                }
             }
             agent.inbox.as_mut().unwrap().done();
         }
+    }
+
+    /// The user took back what they said, except for messages that were not read yet.
+    fn forget_interrupted(&self, inbox: &mut Inbox) {
+        let mut b = self.board();
+        b.said.retain(|said| inbox.is_waiting(said));
+        b.unsettled = !b.said.is_empty();
+        b.interrupted = true;
     }
 
     /// One turn of the interface agent or the manager, and a check that it did
@@ -338,6 +355,9 @@ impl Team {
             // Before the notes, because those may be long.
             text += &self.earlier(&text, agent).await;
             text += &self.section(&found);
+        }
+        if !is_manager && std::mem::take(&mut self.board().interrupted) {
+            text.insert_str(0, prompt::INTERRUPTED);
         }
         let last_note = self.last_note();
         let outcome = agent.run(&text, ui).await;
@@ -464,9 +484,13 @@ impl Team {
 
     /// Tell the manager something, and what it has missed so far.
     fn tell_manager(&self, text: &str) {
+        self.to_manager.send(self.missed() + text);
+    }
+
+    /// The request that the manager has not heard of.
+    fn missed(&self) -> String {
         let missed = self.board().direct.take();
-        let missed = missed.map(|m| format!("[A worker got this request directly]\n{m}\n\n")).unwrap_or_default();
-        self.to_manager.send(missed + text);
+        missed.map(|m| format!("[A worker got this request directly]\n{m}\n\n")).unwrap_or_default()
     }
 
     /// Hand over a request together with the user's own words. One worker gets
@@ -516,6 +540,10 @@ impl Team {
         let words = if said.is_empty() { String::new() } else { format!("\n\nThe user's exact words:\n{said}") };
         if !said.is_empty() {
             b.asked += &format!("{message}{words}\n\n");
+            let words = Words { request: b.request.clone(), asked: b.asked.clone() };
+            if let Err(e) = self.plan_log.lock().unwrap().words(words) {
+                self.setup.screen.notice(&format!("could not save the request: {e}"));
+            }
         }
         if direct && !said.is_empty() {
             let request = format!("{message}{words}");
@@ -598,10 +626,11 @@ impl Team {
     }
 
     /// Stop the manager and all workers. Unfinished steps can be resumed.
-    pub fn stop(&self) {
+    pub fn stop(self: &Arc<Self>) {
         self.cancel_manager.notify_waiters();
         let mut b = self.board();
-        b.workers.drain().for_each(|(_, w)| w.abort());
+        let workers = b.workers.drain().map(|(_, w)| w).collect();
+        self.abort(workers);
         b.questions.clear();
         b.blocked.clear();
         b.plan.reset_active();
@@ -609,7 +638,24 @@ impl Team {
         self.save(&b.plan);
     }
 
-    pub fn clear_plan(&self) {
+    /// End these workers. If they were the last ones, later changes are the user's.
+    fn abort(self: &Arc<Self>, workers: Vec<AbortHandle>) {
+        if workers.is_empty() {
+            return;
+        }
+        workers.iter().for_each(|w| w.abort());
+        let team = self.clone();
+        tokio::spawn(async move {
+            while !workers.iter().all(|w| w.is_finished()) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            if team.running() == 0 {
+                team.history.close().await;
+            }
+        });
+    }
+
+    pub fn clear_plan(self: &Arc<Self>) {
         self.stop();
         let mut b = self.board();
         b.plan = Plan::default();
@@ -619,7 +665,7 @@ impl Team {
     }
 
     /// End everything, before starting over.
-    pub fn dismiss(&self) {
+    pub fn dismiss(self: &Arc<Self>) {
         self.stop();
         self.agents.lock().unwrap().drain(..).for_each(|a| a.abort());
     }
@@ -636,7 +682,7 @@ impl Team {
 
     /// Take back the changes of the latest request, or with `redo` bring them
     /// back. `force` also overwrites what the user changed since.
-    pub async fn undo(&self, redo: bool, force: bool) -> Result<String> {
+    pub async fn undo(self: &Arc<Self>, redo: bool, force: bool) -> Result<String> {
         if self.running() > 0 {
             bail!("steps are still running; /stop stops them");
         }
@@ -721,7 +767,6 @@ impl Team {
         }
     }
 
-    /// Carry out one step. Boxed because it leads to more steps being started.
     /// The state before a request. In a new, large project this takes a while, and work waits for it.
     async fn first_save(&self) -> Result<State> {
         let save = self.history.save();
@@ -735,6 +780,7 @@ impl Team {
         }
     }
 
+    /// Carry out one step. Boxed because it leads to more steps being started.
     fn work(self: Arc<Self>, step: Step, mut prompt: String, busy: Busy) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         Box::pin(async move {
             let mut ui = AgentUi::new(self.setup.screen.clone(), Voice::Worker(step.key.clone()));

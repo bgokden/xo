@@ -72,7 +72,7 @@ Every Luna run was correct. With nano, planning overwrote a file of the user in 
 
 **You can always talk.** Each agent is its own task and they only exchange messages. A message that arrives while an agent works is read before its next model call.
 
-**Your words survive.** The interface agent passes on its interpretation, but your exact words are attached by code, not by the model, and are shown to each worker as context.
+**Your words survive.** The interface agent passes on its interpretation, but your exact words are attached by code, not by the model, and are shown to each worker as context. They are saved with the plan, so a plan that is resumed later has them too. Ctrl-C takes back what was not passed on yet.
 
 **Nothing gets lost between agents.** A small model may write "I will tell the manager" and stop. So when a turn ends and the user's message was not passed on, the interface agent has to choose, as structured output, between `pass_on`, `wait_for_user` and `answered`; code then does it. In the same way, a manager that leaves a request without a plan chooses between `make_plan`, `wait_for_user` and `nothing_to_do`. This costs one short request, and only when the tool was not called. Without a usable answer the work goes ahead. `xo -p` fails if a request was left open.
 
@@ -312,6 +312,8 @@ Each role has an ordered list of `backend/model` entries, on any mix of backends
 - **It covers changes by any means,** also by commands. It works for projects without git, and the user's own repository is never touched.
 - **Only files that changed during the request are restored.** If you changed one of them afterwards, `/undo` stops and names it; `/undo anyway` overwrites it. What you change while the work is going on cannot be told apart.
 - **Failed work is not undone by itself,** because it is often nearly right and the next attempt builds on it. The only exception is after two attempts in a row that ran out of steps (see "Team"). This also puts back what you changed in these files in the meantime.
+- **Nothing is overwritten that `/redo` could not bring back,** such as a file that has grown too large to save. `/undo` stops and names it, unless you add `anyway`. A file that was saved before is followed when git ignores it later.
+- **States are kept for two weeks,** also when another xo works on the same project.
 - **Not saved:** files that git ignores, files over 10 MB, and what exceeds 1 GB in total. Databases, other folders and commits cannot be undone either.
 - **A symbolic link is saved as a link.** What it leads to is not saved, and never changed by `/undo`.
 - **What was there before is never deleted.** If a request makes git ignore less, or makes a large file small, files appear that no earlier state has. `/undo` only deletes files that would have been saved if they had existed, and names the others.
@@ -355,7 +357,7 @@ Transcripts keep every message, also after it was folded into the summary.
 
 A tool call is either free or asks with a *key*, such as `write` or `bash:cargo test`. "Always" approves that key for the session; `auto_approve` does so permanently. `bash` in `auto_approve` covers every `bash:…` key.
 
-- A `bash` key is the program name only for a simple command. With any shell syntax (`&&`, `$()`, redirects) it is the exact command, so approving `cargo` does not approve `cargo test && rm -rf ~`. For `git`, `cargo`, `npm`, `brew` and similar programs the key includes the subcommand, so approving `cargo test` does not approve `cargo publish`; for `npm run test` it includes the script. For `python3`, `node` and other interpreters it includes the script or module, and `find` is approved word for word if it deletes or runs something. Programs that run others, such as `sudo`, `env` and `sh`, are approved word for word. In `auto_approve`, `bash:cargo` still covers all of its subcommands, because you wrote it on purpose.
+- A `bash` key is the program name only for a simple command. With any shell syntax (`&&`, `$()`, redirects) it is the exact command, so approving `cargo` does not approve `cargo test && rm -rf ~`. For `git`, `cargo`, `npm`, `brew` and similar programs the key includes the subcommand, so approving `cargo test` does not approve `cargo publish`; for `npm run test` it includes the script. For `python3`, `node` and other interpreters it includes the script or module, and `find` is approved word for word if it deletes or runs something. Programs that run others, such as `sudo`, `env`, `ssh` and `sh`, are approved word for word, and so is anything run in a container and `make` or `gradle` with more than one word. For `npx`, `uv run`, `timeout 60` and the like, the program they start decides. In `auto_approve`, `bash:cargo` still covers all of its subcommands, because you wrote it on purpose.
 - Paths are resolved through symlinks before the check. Reads and writes outside the project use separate `outside:…` keys, as do writes inside `.git`, where hooks could run code.
 - `git` takes structured arguments because git has flags that write files or run programs.
 - Control characters are removed from everything printed, so output cannot disguise what a prompt is asking.
@@ -371,12 +373,13 @@ Without `--auto`, there is no sandbox and approval is the only barrier.
 
 | | Allowed |
 | --- | --- |
-| Change files | The project without `.git`, temporary folders |
+| Change files | The project and temporary folders, but no `.git` in them and no file named `HEAD` |
 | Read files | Everything outside the home folder; inside it, the project, common toolchains and the folders in `PATH` |
 | Network | This machine only, since tests start servers. A proxy running on it would be a way out |
 | System services | Only a few harmless ones, so a command cannot have another program do the work |
 
-- If a command fails and its output looks like the sandbox was the reason, you are asked whether to run it again without. The model has no say in this. It starts over, so a command that does half its work first does that half twice.
+- `.git` is closed in temporary folders too, and the project folder cannot be moved, because a repository could be changed elsewhere and moved back. A file named `HEAD` can make a repository out of a folder without `.git`. So tests that create repositories ask on macOS.
+- If a command fails and its output looks like the sandbox was the reason, you are asked whether to run it again without. If you say no, it counts as a command that failed, because the sandbox may have had nothing to do with it. The model has no say in this. It starts over, so a command that does half its work first does that half twice.
 - An action you approved with "always" runs without the sandbox, as before.
 - Variables with names like `API_KEY` or `TOKEN` are removed, because output goes to the model. Caches of Go, npm, Python and others are moved to the temporary folder.
 - It protects what is outside the project. Inside it, there is `/undo`.

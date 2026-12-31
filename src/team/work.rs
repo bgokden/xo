@@ -1,11 +1,15 @@
 //! How a step is carried out: a worker, its check, and what follows from the outcome.
 use super::*;
+use crate::plan::MAX_RESULT;
 
 /// Times a worker looks at what happened meanwhile. More could go on for as long as others work.
 const MAX_CATCH_UP: usize = 2;
 
 /// Times a worker is sent back to a failed command.
 const MAX_CORRECTIONS: usize = 2;
+
+/// Room in a result for remarks about the report.
+const MARGIN: usize = 200;
 
 /// Attempts at passing a check before the manager has to decide.
 const MAX_ROUNDS: usize = 3;
@@ -14,6 +18,16 @@ const MAX_ROUNDS: usize = 3;
 /// same failure is recognized.
 fn essence(output: &str) -> String {
     output.chars().filter(|c| !c.is_ascii_digit()).collect()
+}
+
+/// Some models write `**FAILED**: ...`.
+fn plain_start(text: String) -> String {
+    let marks = ['*', '#', '_', '`', ' '];
+    let plain = text.trim_start_matches(marks);
+    match ["FAILED", SPLIT].iter().find(|word| plain.starts_with(*word)) {
+        Some(word) => format!("{word}{}", plain[word.len()..].trim_start_matches(['*', '_', '`'])),
+        None => text,
+    }
 }
 
 /// What a worker without steps left tells the next one. Without it, the next one would try the same again.
@@ -122,6 +136,8 @@ impl Team {
         self.board().rechecked.clear();
         let mut changed: Vec<String> = Vec::new();
         let mut last_failure = None;
+        // What the worker's tools show.
+        let mut shown = String::new();
         let before = self.board().before.clone().filter(|_| step.whole);
         let mut worker = self.worker(&step);
         // The prompt has everything that was asked up to here.
@@ -150,7 +166,7 @@ impl Team {
             }
             if !ok || step.check.is_empty() {
                 if let Some(output) = &worker.work.failure {
-                    report += &format!("\n\nThe last command failed:\n{}", clip_tail(output, 1500));
+                    shown += &format!("\n\nThe last command failed:\n{}", clip_tail(output, 1000));
                 }
                 break (ok, report);
             }
@@ -185,12 +201,16 @@ impl Team {
         };
         // A worker may claim a test that it never ran.
         if !worker.work.ran.is_empty() || (!changed.is_empty() && step.check.is_empty()) {
-            report += &format!("\n\nCommands run: {}", commands(&worker.work.ran));
+            shown += &format!("\n\nCommands run: {}", commands(&worker.work.ran));
         }
         if !changed.is_empty() {
-            report += &format!("{CHANGED}{}", changed.join(", "));
+            shown += &format!("{CHANGED}{}", clip_head(&changed.join(", "), 600));
         }
-        (ok, report)
+        if !step.whole || !ok {
+            // The plan keeps only so much of a report, and this part matters more than the worker's words.
+            report = clip_head(&report, MAX_RESULT.saturating_sub(shown.len() + MARGIN).max(300));
+        }
+        (ok, report + &shown)
     }
 
     /// Before work counts as done, have the worker look at what happened meanwhile: new words of the user, and changes
@@ -267,7 +287,7 @@ impl Team {
         loop {
             let text = match worker.run(&message, ui).await {
                 Ok(Outcome::Answer(text)) if text.is_empty() => return (false, "ended without a report".into()),
-                Ok(Outcome::Answer(text)) => text,
+                Ok(Outcome::Answer(text)) => plain_start(text),
                 Ok(Outcome::Stopped(why)) if why.starts_with(OUT_OF_STEPS) => {
                     return (false, format!("{why}\n\n{}", handover(worker).await));
                 }
@@ -378,24 +398,33 @@ impl Team {
         self.reopen_outdated().await;
         self.save(&self.board().plan);
         self.dispatch().await;
+        // Before the project is saved, because new work may begin meanwhile.
+        let outcome = self.outcome(ok, &report);
         if self.running() == 0 {
             self.history.close().await;
         }
+        if let Some((to, text)) = outcome {
+            to.send(text);
+        }
+    }
+
+    /// Who has to hear about a finished step, and what.
+    fn outcome(&self, ok: bool, report: &str) -> Option<(&Outbox, String)> {
         let mut b = self.board();
         if ok && b.plan.is_complete() && b.direct.take().is_some() {
             // Nobody but this worker was involved, so its report is the outcome.
             b.news.clear();
-            self.to_interface.send(format!("[Message from the manager]\n{report}"));
-            return;
+            return Some((&self.to_interface, format!("[Message from the manager]\n{report}")));
         }
         // Successful steps speak for themselves. The manager is needed when
         // something failed or when nothing is left to do.
-        if (!ok || b.workers.is_empty()) && !b.news.is_empty() {
-            let news = std::mem::take(&mut b.news);
-            let reports: Vec<String> = news.iter().filter_map(|k| b.plan.get(k)).map(report_of).collect();
-            let text = format!("[Finished steps]\n{}\n\n{}", reports.join("\n\n"), b.plan.outlook());
-            drop(b);
-            self.tell_manager(&text);
+        if (ok && !b.workers.is_empty()) || b.news.is_empty() {
+            return None;
         }
+        let news = std::mem::take(&mut b.news);
+        let reports: Vec<String> = news.iter().filter_map(|k| b.plan.get(k)).map(report_of).collect();
+        let text = format!("[Finished steps]\n{}\n\n{}", reports.join("\n\n"), b.plan.outlook());
+        drop(b);
+        Some((&self.to_manager, self.missed() + &text))
     }
 }

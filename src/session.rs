@@ -21,6 +21,17 @@ enum Record {
     },
     /// The whole plan after a change.
     Plan(Plan),
+    /// What the user said about the plan.
+    Words(Words),
+}
+
+/// What the user asked for, word for word.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Words {
+    /// The latest request.
+    pub request: String,
+    /// Everything since the work began.
+    pub asked: String,
 }
 
 pub struct Session {
@@ -92,6 +103,14 @@ impl Session {
         })
     }
 
+    pub fn last_words(path: &Path) -> Option<Words> {
+        let text = read(path).ok()?;
+        text.lines().rev().find_map(|l| match serde_json::from_str(l) {
+            Ok(Record::Words(w)) => Some(w),
+            _ => None,
+        })
+    }
+
     /// The conversation that was used last, which may have begun before others.
     pub fn latest(base: &Path, cwd: &Path) -> Option<PathBuf> {
         let used = |p: &PathBuf| p.metadata().and_then(|m| m.modified()).ok();
@@ -133,7 +152,7 @@ impl Session {
             match serde_json::from_str(line) {
                 Ok(Record::Message(m)) => memory.window.push(m),
                 Ok(Record::Fold { count, summary }) => memory.fold(count, summary),
-                Ok(Record::Plan(_)) => {}
+                Ok(Record::Plan(_) | Record::Words(_)) => {}
                 Err(_) => {}
             }
         }
@@ -162,6 +181,10 @@ impl Session {
 
     pub fn plan(&mut self, plan: &Plan) -> Result<()> {
         self.write(&serde_json::to_string(&Record::Plan(plan.clone()))?)
+    }
+
+    pub fn words(&mut self, words: Words) -> Result<()> {
+        self.write(&serde_json::to_string(&Record::Words(words))?)
     }
 
     pub fn fold(&mut self, count: usize, summary: &str) -> Result<()> {

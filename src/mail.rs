@@ -1,4 +1,5 @@
 //! Messages between agents, and knowing when everyone is done.
+use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 
@@ -70,14 +71,14 @@ impl Outbox {
 
 pub struct Inbox {
     rx: mpsc::UnboundedReceiver<Mail>,
-    peeked: Option<Mail>,
+    peeked: VecDeque<Mail>,
     /// Messages being handled count as activity until `done`.
     handling: Vec<Busy>,
 }
 
 pub fn channel(activity: &Activity) -> (Outbox, Inbox) {
     let (tx, rx) = mpsc::unbounded_channel();
-    (Outbox { tx, activity: activity.clone() }, Inbox { rx, peeked: None, handling: vec![] })
+    (Outbox { tx, activity: activity.clone() }, Inbox { rx, peeked: VecDeque::new(), handling: vec![] })
 }
 
 impl Inbox {
@@ -88,7 +89,7 @@ impl Inbox {
 
     /// Wait for a message. None when nobody can send any more.
     pub async fn next(&mut self) -> Option<String> {
-        let m = match self.peeked.take() {
+        let m = match self.peeked.pop_front() {
             Some(m) => m,
             None => self.rx.recv().await?,
         };
@@ -96,15 +97,23 @@ impl Inbox {
     }
 
     pub fn try_next(&mut self) -> Option<String> {
-        let m = self.peeked.take().or_else(|| self.rx.try_recv().ok())?;
+        let m = self.peeked.pop_front().or_else(|| self.rx.try_recv().ok())?;
         Some(self.accept(m))
     }
 
     pub fn has_next(&mut self) -> bool {
-        if self.peeked.is_none() {
-            self.peeked = self.rx.try_recv().ok();
-        }
-        self.peeked.is_some()
+        self.look();
+        !self.peeked.is_empty()
+    }
+
+    fn look(&mut self) {
+        self.peeked.extend(std::iter::from_fn(|| self.rx.try_recv().ok()));
+    }
+
+    /// Whether this message has arrived but nobody has read it yet.
+    pub fn is_waiting(&mut self, text: &str) -> bool {
+        self.look();
+        self.peeked.iter().any(|m| m.text == text)
     }
 
     /// Everything received so far has been dealt with.
