@@ -689,7 +689,7 @@ impl Team {
             let b = self.board();
             starts(&b) && b.before.is_none() && !b.looked
         };
-        let before = if first { self.history.save().await.map(Some) } else { Ok(None) };
+        let before = if first { self.first_save().await.map(Some) } else { Ok(None) };
         let before = before.unwrap_or_else(|e| {
             self.setup.screen.notice(&format!("no /undo and no second look at this work: {e:#}"));
             None
@@ -722,6 +722,19 @@ impl Team {
     }
 
     /// Carry out one step. Boxed because it leads to more steps being started.
+    /// The state before a request. In a new, large project this takes a while, and work waits for it.
+    async fn first_save(&self) -> Result<State> {
+        let save = self.history.save();
+        tokio::pin!(save);
+        tokio::select! {
+            done = &mut save => done,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
+                self.setup.screen.info("saving the files for /undo; the first time takes longer in a large project");
+                save.await
+            }
+        }
+    }
+
     fn work(self: Arc<Self>, step: Step, mut prompt: String, busy: Busy) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         Box::pin(async move {
             let mut ui = AgentUi::new(self.setup.screen.clone(), Voice::Worker(step.key.clone()));
