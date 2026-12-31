@@ -55,6 +55,20 @@ impl Default for MemoryConfig {
     }
 }
 
+impl MemoryConfig {
+    /// Large values shrink to fit, but with too little an agent forgets what it is doing.
+    pub fn check(&self) -> Result<()> {
+        for (name, value, min) in
+            [("window", self.window, 1000), ("keep_last", self.keep_last, 1), ("summary", self.summary, 100)]
+        {
+            if value < min {
+                bail!("memory: {name} must be at least {min}");
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Models for each role, as `backend/model`: one, or a list to try in order.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -216,6 +230,7 @@ pub fn load() -> Result<Config> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
+    cfg.memory.check().with_context(|| format!("in {}", path.display()))?;
     let _ = KEY_VARIABLES.set(cfg.backends.values().filter_map(|b| b.api_key_env.clone()).collect());
     Ok(cfg)
 }

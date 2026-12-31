@@ -132,3 +132,69 @@ impl Provider for Ollama {
             .collect())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Ask a server that answers with `lines` and then keeps the connection open or closes it.
+    async fn reply(lines: Vec<Value>, stays_open: bool) -> (Result<Reply>, String) {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut s, _) = server.accept().await.unwrap();
+            let _ = s.read(&mut [0; 4096]).await;
+            let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
+            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}").as_bytes()).await;
+            if stays_open {
+                std::future::pending::<()>().await;
+            }
+        });
+        let ollama = Ollama { http: reqwest::Client::new(), url, key: None };
+        let (model, system, messages, tools) = ("m", "", &[][..], &[][..]);
+        let req = Request { model, system, messages, tools, num_ctx: 4096, think: None, schema: None, deep: false };
+        let mut shown = String::new();
+        let mut show = |t: &str| shown.push_str(t);
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(20), ollama.chat(req, &mut show)).await;
+        (answer.expect("it should not wait for more"), shown)
+    }
+
+    #[tokio::test]
+    async fn puts_a_reply_together() {
+        let call = |name: &str| json!({"function": {"name": name, "arguments": {"path": "a"}}});
+        let lines = vec![
+            json!({"message": {"thinking": "hm"}}),
+            json!({"message": {"content": "Hel"}}),
+            json!({"message": {"content": "lo", "tool_calls": [call("read")]}}),
+            json!({"message": {"tool_calls": [call("ls")]}}),
+            json!({"message": {}, "done": true, "done_reason": "length", "prompt_eval_count": 7, "eval_count": 20,
+                "eval_duration": 2_000_000_000u64}),
+        ];
+        let (reply, shown) = reply(lines, true).await;
+        let reply = reply.unwrap();
+        assert_eq!((reply.message.content.as_str(), shown.as_str()), ("Hello", "Hello"));
+        assert_eq!((reply.message.thinking.as_str(), reply.truncated), ("hm", true));
+        let calls: Vec<_> = reply.message.tool_calls.iter().map(|c| (c.id.as_str(), c.name.as_str())).collect();
+        assert_eq!(calls, [("call_0", "read"), ("call_1", "ls")]);
+        assert_eq!((reply.prompt_tokens, reply.output_tokens, reply.tokens_per_sec), (7, 20, Some(10.0)));
+    }
+
+    #[tokio::test]
+    async fn does_not_wait_for_a_loop_to_end() {
+        for part in ["content", "thinking"] {
+            let lines = vec![json!({"message": {part: "I will fix it now. "}}); 1000];
+            let (reply, _) = reply(lines, true).await;
+            let m = reply.map(|r| (r.truncated, r.message)).unwrap();
+            assert!(m.0 && m.1.content.len() + m.1.thinking.len() < 5000, "{part}");
+        }
+    }
+
+    #[tokio::test]
+    async fn errors_are_told_apart() {
+        let (lost, _) = reply(vec![json!({"message": {"content": "Hel"}})], false).await;
+        assert!(is_transient(&lost.unwrap_err()));
+        let (failed, _) = reply(vec![json!({"error": "model runner has crashed"})], true).await;
+        assert!(failed.unwrap_err().to_string().contains("has crashed"));
+    }
+}

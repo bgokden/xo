@@ -425,14 +425,17 @@ impl Repl {
 
     fn memory(&self, arg: &str) -> Result<()> {
         let mut limits = self.setup.shared.limits.write().unwrap();
+        let mut new = limits.clone();
         if let Some((name, value)) = arg.split_once(' ') {
             let n: usize = value.trim().parse().context("expected a number")?;
             match name {
-                "window" => limits.window = n,
-                "keep_last" => limits.keep_last = n,
-                "summary" => limits.summary = n,
+                "window" => new.window = n,
+                "keep_last" => new.keep_last = n,
+                "summary" => new.summary = n,
                 _ => bail!("expected window, keep_last or summary"),
             }
+            new.check()?;
+            *limits = new;
         } else if !arg.is_empty() {
             bail!("usage: /memory window 12000");
         }
@@ -468,6 +471,80 @@ mod tests {
         assert!(matches!(later.pop_front(), Some(Command::Interrupt)));
         tx.send(Command::End).ok();
         assert!(matches!(attend(forever(), &mut commands, &mut later, false).await, Attended::End));
+    }
+
+    fn repl() -> (tempfile::TempDir, Repl) {
+        use crate::agent::testing;
+        let (dir, ctx) = tools::test_ctx();
+        let roles = vec![(Role::Main, testing::target("near", "m", testing::Script::new(vec![])))];
+        let session = Session::create(&dir.path().join("data"), &ctx.cwd);
+        let setup = Setup {
+            cfg: testing::config(),
+            target: roles[0].1.clone(),
+            shared: testing::shared(false, roles),
+            ctx,
+            context: String::new(),
+            tools: tools::all(),
+            screen: Arc::new(crate::ui::Screen::window()),
+            attended: true,
+            plan_first: false,
+        };
+        let path = session.path.clone();
+        let team = Team::start(setup.clone(), session, Saved::default());
+        (dir, Repl { setup, team, session: path, shared: String::new(), listed: vec![] })
+    }
+
+    #[tokio::test]
+    async fn every_command_answers() {
+        let (_dir, mut r) = repl();
+        std::fs::write(r.setup.ctx.cwd.join("notes.md"), "# Hi").unwrap();
+        let screen = r.setup.screen.clone();
+        let latest = || screen.view().unwrap().chat.last().map(|e| e.text.clone()).unwrap_or_default();
+        for (line, expected) in [
+            ("/help", "/undo"),
+            ("/plan", ""),
+            ("/auto", "auto: "),
+            ("/auto", "auto is off"),
+            ("/memory window 9000", "9000 tokens"),
+            ("/memory", "9000 tokens"),
+            ("/think", "thinking"),
+            ("/notes", "no notes"),
+            ("/model", "each agent's own"),
+            ("/session", "sessions"),
+            ("/stop", "stopped"),
+            ("/drop", "the plan is gone"),
+            ("/new", "new session"),
+            ("!echo out; exit 3", "out\n[exit status: 3]"),
+        ] {
+            r.line(line).await.unwrap_or_else(|e| panic!("{line}: {e:#}"));
+            assert!(latest().contains(expected), "{line}: {}", latest());
+        }
+        assert!(r.shared.contains("I ran `echo out; exit 3`"), "the next message tells the model");
+        r.line("/open notes").await.unwrap();
+        assert_eq!(screen.view().unwrap().open.as_ref().unwrap().name, "notes.md");
+        for (line, expected) in [
+            ("/nonsense", "unknown command"),
+            ("/undo", "nothing to undo"),
+            ("/redo", "nothing to redo"),
+            ("/open", "usage"),
+            ("/open no-such-file-anywhere", "no file"),
+            ("/find", "usage"),
+            ("/find something", "nothing like that"),
+            ("/resume", "no earlier sessions"),
+            ("/resume 0", "no such number"),
+            ("/resume 7", "no such number"),
+            ("/resume x", "usage"),
+            ("/notes forget x", "usage"),
+            ("/notes forget 4", ""),
+            ("/memory window", "usage"),
+            ("/memory window much", "expected a number"),
+            ("/memory window 0", "at least"),
+            ("/memory keep_last 0", "at least"),
+            ("/memory size 1", "expected window"),
+        ] {
+            let told = r.line(line).await.expect_err(line).to_string();
+            assert!(told.contains(expected), "{line}: {told}");
+        }
     }
 
     #[test]
