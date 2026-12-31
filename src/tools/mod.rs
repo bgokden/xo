@@ -12,7 +12,7 @@ pub use check::Checks;
 pub use fs::read_text;
 pub use sandbox::available as has_sandbox;
 pub use search::{project_files, project_files_and_links};
-pub use shell::{covers, exec, with_ending};
+pub use shell::{covers, end_all, exec, with_ending};
 pub use web::Links;
 
 use anyhow::{Context, Result, anyhow, bail};

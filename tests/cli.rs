@@ -203,6 +203,23 @@ fn commands_end_with_xo() {
 }
 
 #[test]
+fn what_a_command_left_running_ends_with_xo() {
+    // The second one does not end when it is asked to.
+    let command = "sleep 60 & echo $! > one; (trap '' TERM; echo > ready; while :; do sleep 0.1; done) & echo $! > two; \
+                   while [ ! -e ready ]; do sleep 0.05; done";
+    let see = call("bash", json!({"command": "kill -0 $(cat one) && kill -0 $(cat two) && echo both > seen"}));
+    let w = World::new(vec![call("bash", json!({"command": command})), see, say("Started.")], false);
+    let (code, _, err) = w.run(&["-p", "--solo", "--yolo", "go"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(w.project("seen").exists(), "they run until xo ends");
+    for name in ["one", "two"] {
+        let pid: i32 = std::fs::read_to_string(w.project(name)).unwrap().trim().parse().unwrap();
+        // SAFETY: signal 0 only asks whether the process exists.
+        until("it should have ended", || unsafe { libc::kill(pid, 0) } != 0);
+    }
+}
+
+#[test]
 fn says_how_to_start_a_server_that_does_not_answer() {
     let mut w = World::new(vec![], false);
     // A port that was free a moment ago.

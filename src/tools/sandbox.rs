@@ -152,7 +152,7 @@ const MAX_ENTRIES: usize = 1_000_000;
 /// Every repository in the project, such as those of submodules: each `.git`, and each folder that is one without it.
 /// None if that cannot be said for sure.
 fn repositories(project: &Path) -> Option<Vec<PathBuf>> {
-    let found = find(project, MAX_ENTRIES, false)?;
+    let found = find(project, MAX_ENTRIES, None)?;
     // One that leads somewhere else would stay open.
     (!found.iter().any(|r| is_git(r) && leads_away(r))).then_some(found)
 }
@@ -161,16 +161,22 @@ fn is_git(path: &Path) -> bool {
     path.file_name().is_some_and(|name| name == ".git")
 }
 
-/// With `unlock`, folders that cannot be read are made readable, because a command can hide something that way.
-fn find(project: &Path, limit: usize, unlock: bool) -> Option<Vec<PathBuf>> {
+/// The repositories in a project. None if that cannot be told: there are too many files, or the user has a folder that
+/// cannot be read, which a command could open. With `opened`, such folders are opened instead.
+fn find(project: &Path, limit: usize, mut opened: Option<&mut Opened>) -> Option<Vec<PathBuf>> {
     let (mut found, mut open, mut seen) = (Vec::new(), vec![project.to_path_buf()], 0);
     while let Some(folder) = open.pop() {
-        if unlock && std::fs::read_dir(&folder).is_err() {
-            make_open(&folder);
+        if let Some(opened) = &mut opened {
+            opened.open(&folder);
+        }
+        let entries = std::fs::read_dir(&folder);
+        let denied = entries.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+        // SAFETY: plain syscall. What belongs to someone else is closed to the command too.
+        if denied && opened.is_none() && folder.metadata().map_or(true, |m| m.uid() == unsafe { libc::geteuid() }) {
+            return None;
         }
         let (mut head, mut objects) = (false, false);
-        // What cannot be read here cannot be read by the command either.
-        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+        for entry in entries.into_iter().flatten().flatten() {
             seen += 1;
             let Ok(kind) = entry.file_type() else { continue };
             let name = entry.file_name();
@@ -193,10 +199,27 @@ fn find(project: &Path, limit: usize, unlock: bool) -> Option<Vec<PathBuf>> {
     Some(found)
 }
 
-fn make_open(folder: &Path) {
-    if let Ok(m) = folder.metadata() {
-        let mode = m.permissions().mode() | 0o700;
-        let _ = std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode));
+/// Folders that were opened to look into them. They get their permissions back in the end.
+#[derive(Default)]
+struct Opened(Vec<(PathBuf, std::fs::Permissions)>);
+
+impl Opened {
+    fn open(&mut self, folder: &Path) {
+        let Ok(m) = folder.metadata() else { return };
+        let mode = m.permissions().mode();
+        let open = std::fs::Permissions::from_mode(mode | 0o700);
+        if mode & 0o700 != 0o700 && std::fs::set_permissions(folder, open).is_ok() {
+            self.0.push((folder.into(), m.permissions()));
+        }
+    }
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        // The innermost first, because the outer ones lead to them.
+        for (folder, before) in self.0.drain(..).rev() {
+            let _ = std::fs::set_permissions(folder, before);
+        }
     }
 }
 
@@ -219,14 +242,15 @@ impl Watch {
     }
 
     fn start(project: &Path) -> Option<Self> {
-        let before = find(project, MAX_ENTRIES, false)?.iter().filter_map(|r| identity(r)).collect();
+        let before = find(project, MAX_ENTRIES, None)?.iter().filter_map(|r| identity(r)).collect();
         Some(Self { project: project.into(), before })
     }
 
     /// Rename what makes a folder a repository, for those that are new. Nothing is deleted, because it could be the
     /// user who made one at the same moment. Returns the new names.
     pub fn disarm(&self) -> Vec<PathBuf> {
-        let found = find(&self.project, usize::MAX, true).unwrap_or_default();
+        let mut opened = Opened::default();
+        let found = find(&self.project, usize::MAX, Some(&mut opened)).unwrap_or_default();
         let new = found.into_iter().filter(|r| identity(r).is_none_or(|id| !self.before.contains(&id)));
         new.filter_map(|r| {
             let from = if is_git(&r) { r } else { r.join("HEAD") };
@@ -234,7 +258,6 @@ impl Watch {
             let name = from.file_name()?.to_str()?;
             let free = |to: &PathBuf| to.symlink_metadata().is_err();
             let to = (1..).map(|n| folder.join(format!("{name}.blocked-{n}"))).find(free)?;
-            make_open(folder);
             std::fs::rename(&from, &to).ok()?;
             Some(to)
         })
@@ -510,11 +533,39 @@ mod tests {
         std::fs::write(p.join("HEAD"), "only a file").unwrap();
         assert_eq!(watch.disarm().len(), 4);
         assert!(p.join("sub/.git.blocked-1/hooks").exists() && p.join("bare/HEAD.blocked-1").exists());
+        std::fs::set_permissions(p.join("hidden"), std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(repositories(&p).unwrap(), [p.join(".git"), p.join("moved/er/.git")]);
         // The same when nobody waits for the end.
         std::fs::create_dir(p.join("sub/.git")).unwrap();
         drop(watch);
         assert!(p.join("sub/.git.blocked-2").exists() && !p.join("sub/.git").exists());
+    }
+
+    #[test]
+    fn closed_folders_stay_closed() {
+        let dir = project();
+        let p = dir.path().join("p");
+        let mode = |name: &str| p.join(name).metadata().unwrap().permissions().mode() & 0o777;
+        let close = |name: &str, to| {
+            std::fs::set_permissions(p.join(name), std::fs::Permissions::from_mode(to)).unwrap();
+        };
+        // What the user keeps in there is unknown, so commands ask.
+        std::fs::create_dir_all(p.join("mine/.git")).unwrap();
+        close("mine", 0o000);
+        assert!(repositories(&p).is_none() && Watch::start(&p).is_none() && bash("ls", &p).is_none());
+        assert_eq!(mode("mine"), 0o000);
+        close("mine", 0o700);
+        // What a command closed is searched and closed again, also when only its inside is out of reach.
+        let watch = Watch::start(&p).unwrap();
+        std::fs::create_dir_all(p.join("outer/inner/.git")).unwrap();
+        close("outer/inner", 0o000);
+        close("outer", 0o600);
+        assert_eq!(watch.disarm().len(), 1);
+        assert_eq!(mode("outer"), 0o600);
+        close("outer", 0o700);
+        assert_eq!(mode("outer/inner"), 0o000);
+        close("outer/inner", 0o700);
+        assert!(p.join("outer/inner/.git.blocked-1").exists() && p.join("mine/.git").exists());
     }
 
     #[test]

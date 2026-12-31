@@ -74,7 +74,9 @@ struct Cli {
 
 #[tokio::main]
 async fn main() {
-    match start().await {
+    let ended = start().await;
+    tools::end_all().await;
+    match ended {
         // Exit without waiting for blocked threads, such as the one reading input.
         Ok(code) => std::process::exit(code),
         Err(e) => {

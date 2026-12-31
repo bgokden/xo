@@ -18,6 +18,44 @@ impl Drop for Group {
     }
 }
 
+/// Groups whose command has ended while something it started still runs, such as a server.
+static LEFT: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+fn runs(group: i32) -> bool {
+    // SAFETY: plain syscall. Signal 0 only asks.
+    let known = unsafe { libc::kill(-group, 0) } == 0;
+    known || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Remember `group` until nothing in it runs, because its number can be used again after that.
+fn leave(group: i32) {
+    LEFT.lock().unwrap().push(group);
+    tokio::spawn(async move {
+        while runs(group) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        LEFT.lock().unwrap().retain(|g| *g != group);
+    });
+}
+
+/// End what commands have left running. They get a moment to do it themselves.
+pub async fn end_all() {
+    let end = |signal| {
+        for group in LEFT.lock().unwrap().iter().filter(|g| runs(**g)) {
+            // SAFETY: plain syscall for a group that a command of ours started.
+            unsafe { libc::kill(-group, signal) };
+        }
+    };
+    end(libc::SIGTERM);
+    for _ in 0..20 {
+        if !LEFT.lock().unwrap().iter().any(|g| runs(*g)) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    end(libc::SIGKILL);
+}
+
 const KEEP: usize = 1 << 20;
 
 async fn drain(mut r: impl AsyncRead + Unpin, buf: Arc<Mutex<Vec<u8>>>) {
@@ -36,13 +74,16 @@ async fn drain(mut r: impl AsyncRead + Unpin, buf: Arc<Mutex<Vec<u8>>>) {
 pub async fn exec(cmd: &mut Command, timeout: Duration) -> Result<(Option<ExitStatus>, String)> {
     crate::config::hide_keys(cmd);
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).spawn()?;
-    let mut group = Group(child.id().map(|p| p as i32));
+    let pid = child.id().map(|p| p as i32);
+    let mut group = Group(pid);
     let buf = Arc::new(Mutex::new(Vec::new()));
     let out = tokio::spawn(drain(child.stdout.take().unwrap(), buf.clone()));
     let err = tokio::spawn(drain(child.stderr.take().unwrap(), buf.clone()));
     let status = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(s) => {
-            group.0 = None;
+            if let Some(pid) = group.0.take() {
+                leave(pid);
+            }
             Some(s?)
         }
         Err(_) => {
@@ -52,7 +93,11 @@ pub async fn exec(cmd: &mut Command, timeout: Duration) -> Result<(Option<ExitSt
     };
     // A background process can keep the pipes open; do not wait for it.
     let _ = tokio::time::timeout(Duration::from_millis(500), async { tokio::join!(out, err) }).await;
-    let text = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+    let mut text = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+    if status.is_some() && pid.is_some_and(runs) {
+        text.truncate(text.trim_end().len());
+        text.push_str("\n[Something it started still runs in the background. It ends when xo ends.]");
+    }
     Ok((status, text))
 }
 
@@ -419,7 +464,8 @@ mod tests {
         assert!(run(json!({"command": "echo no >&2; exit 3"})).await.contains("exit status: 3"));
         let t = std::time::Instant::now();
         assert!(run(json!({"command": "sleep 30 | cat", "timeout": 1})).await.contains("timeout"));
-        assert_eq!(run(json!({"command": "sleep 5 & echo ok"})).await, "ok");
+        let text = run(json!({"command": "sleep 5 & echo ok"})).await;
+        assert!(text.starts_with("ok\n[Something it started still runs"), "{text}");
         assert!(t.elapsed().as_secs() < 5);
     }
 }
