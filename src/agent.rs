@@ -422,7 +422,7 @@ impl Agent {
                 cuts += 1;
                 ui.notice("the reply was too long or repeated itself; asking for a shorter one");
                 let start = clip_head(reply.message.content.trim(), 1000);
-                let start = if start.is_empty() { "[nothing but thoughts]".into() } else { start };
+                let start = if start.is_empty() { "[nothing that can be used]".into() } else { start };
                 self.push(Message::new("assistant", start), ui);
                 self.push(Message::new("user", prompt::CUT_OFF), ui);
                 continue;

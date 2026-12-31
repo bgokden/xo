@@ -51,6 +51,8 @@ impl Provider for Ollama {
         });
         if !req.tools.is_empty() {
             body["tools"] = json!(req.tools);
+            // Ollama holds a tool call back until it is complete, but not this, so a loop inside it is noticed.
+            body["logprobs"] = json!(self.is_local_install());
         }
         if let Some(t) = req.think {
             body["think"] = json!(t);
@@ -64,11 +66,16 @@ impl Provider for Ollama {
 
         let mut reply = Reply { message: Message::new("assistant", ""), ..Default::default() };
         let mut done = false;
-        let (mut thinking, mut content) = (Loop::default(), Loop::default());
+        let (mut thinking, mut content, mut tokens) = (Loop::default(), Loop::default(), Loop::default());
+        // Everything the model writes, as it writes it.
+        let mut written = String::new();
         each_line(resp, |line| {
             let v: Value = serde_json::from_str(line).context("invalid JSON from Ollama")?;
             if let Some(e) = v["error"].as_str() {
                 bail!("Ollama: {e}");
+            }
+            for token in v["logprobs"].as_array().into_iter().flatten() {
+                written.push_str(token["token"].as_str().unwrap_or_default());
             }
             let m = &v["message"];
             if let Some(t) = m["thinking"].as_str().filter(|t| !t.is_empty()) {
@@ -95,7 +102,10 @@ impl Provider for Ollama {
                 let ns = n("eval_duration");
                 reply.tokens_per_sec = (ns > 0).then_some(reply.output_tokens as f64 * 1e9 / ns as f64);
             }
-            if !done && (thinking.is_in(&reply.message.thinking) || content.is_in(&reply.message.content)) {
+            let loops = thinking.is_in(&reply.message.thinking)
+                || content.is_in(&reply.message.content)
+                || tokens.is_in(&written);
+            if !done && loops {
                 (done, reply.truncated) = (true, true);
             }
             Ok(!done)
@@ -188,6 +198,15 @@ mod tests {
             let m = reply.map(|r| (r.truncated, r.message)).unwrap();
             assert!(m.0 && m.1.content.len() + m.1.thinking.len() < 5000, "{part}");
         }
+    }
+
+    #[tokio::test]
+    async fn notices_a_loop_in_a_tool_call_that_is_held_back() {
+        let token = |t: &str| json!({"message": {"content": ""}, "logprobs": [{"token": t, "logprob": -0.1}]});
+        let mut lines = vec![token("<tool_call>"), token("{\"name\": \"write\", \"content\": \"")];
+        lines.extend(vec![token("x = 1\\n"); 1000]);
+        let reply = reply(lines, true).await.0.unwrap();
+        assert!(reply.truncated && reply.message.content.is_empty() && reply.message.tool_calls.is_empty());
     }
 
     #[tokio::test]

@@ -4,6 +4,7 @@
 //! command a file system of its own. Where neither works, xo keeps asking.
 use crate::config;
 use std::ffi::OsString;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
@@ -84,9 +85,16 @@ fn seatbelt(project: &Path, home: PathBuf) -> Option<(Command, PathBuf)> {
         ("DATA".into(), real(config::data_dir())),
     ];
     // Another folder could take its place, or it could be changed elsewhere and moved back.
-    for (i, folder) in project.ancestors().enumerate() {
+    let mut kept: Vec<PathBuf> = project.ancestors().map(PathBuf::from).collect();
+    // `sandbox.sb` closes every `.git`. These have other names.
+    for (i, bare) in repositories(project)?.into_iter().filter(|r| !is_git(r)).enumerate() {
+        rules += &format!("(deny file-write* (subpath (param \"BARE{i}\")))\n");
+        kept.extend(bare.ancestors().take_while(|a| *a != project).map(PathBuf::from));
+        folders.push((format!("BARE{i}"), bare));
+    }
+    for (i, folder) in kept.into_iter().enumerate() {
         rules += &format!("(deny file-write-unlink (literal (param \"KEEP{i}\")))\n");
-        folders.push((format!("KEEP{i}"), folder.to_path_buf()));
+        folders.push((format!("KEEP{i}"), folder));
     }
     for (i, folder) in own_programs(&home).into_iter().enumerate() {
         rules += &format!("(allow file-read-data (subpath (param \"PATH{i}\")))\n");
@@ -139,30 +147,99 @@ fn leads_away(git: &Path) -> bool {
 }
 
 /// How many files are looked at to find the repositories in a project.
-const MAX_ENTRIES: usize = 300_000;
+const MAX_ENTRIES: usize = 1_000_000;
 
-/// Every `.git` in the project, such as those of submodules. None if that cannot be said for sure.
+/// Every repository in the project, such as those of submodules: each `.git`, and each folder that is one without it.
+/// None if that cannot be said for sure.
 fn repositories(project: &Path) -> Option<Vec<PathBuf>> {
+    let found = find(project, MAX_ENTRIES, false)?;
+    // One that leads somewhere else would stay open.
+    (!found.iter().any(|r| is_git(r) && leads_away(r))).then_some(found)
+}
+
+fn is_git(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == ".git")
+}
+
+/// With `unlock`, folders that cannot be read are made readable, because a command can hide something that way.
+fn find(project: &Path, limit: usize, unlock: bool) -> Option<Vec<PathBuf>> {
     let (mut found, mut open, mut seen) = (Vec::new(), vec![project.to_path_buf()], 0);
     while let Some(folder) = open.pop() {
+        if unlock && std::fs::read_dir(&folder).is_err() {
+            make_open(&folder);
+        }
+        let (mut head, mut objects) = (false, false);
         // What cannot be read here cannot be read by the command either.
-        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
             seen += 1;
-            let kind = entry.file_type().ok()?;
-            match entry.file_name() == ".git" {
-                // It leads somewhere else, which would stay open.
-                true if leads_away(&entry.path()) => return None,
-                true => found.push(entry.path()),
-                false if kind.is_dir() => open.push(entry.path()),
-                false => {}
+            let Ok(kind) = entry.file_type() else { continue };
+            let name = entry.file_name();
+            head |= name == "HEAD" && !kind.is_dir();
+            objects |= name == "objects" && !kind.is_file();
+            if name == ".git" {
+                found.push(entry.path());
+            } else if kind.is_dir() {
+                open.push(entry.path());
             }
         }
-        if seen > MAX_ENTRIES {
+        if head && objects && folder != project {
+            found.push(folder);
+        }
+        if seen > limit {
             return None;
         }
     }
     found.sort();
     Some(found)
+}
+
+fn make_open(folder: &Path) {
+    if let Ok(m) = folder.metadata() {
+        let mode = m.permissions().mode() | 0o700;
+        let _ = std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode));
+    }
+}
+
+/// Bubblewrap cannot forbid a name, so a command can make a new repository, whose hooks would run later, outside. This
+/// finds and disarms it when the command has ended, also when it was cancelled.
+pub struct Watch {
+    project: PathBuf,
+    before: Vec<PathBuf>,
+}
+
+impl Watch {
+    /// None where the rules of the sandbox forbid it.
+    pub fn new(project: &Path) -> Option<Self> {
+        if cfg!(target_os = "macos") { None } else { Self::start(project) }
+    }
+
+    fn start(project: &Path) -> Option<Self> {
+        Some(Self { project: project.into(), before: find(project, MAX_ENTRIES, false)? })
+    }
+
+    /// Rename what makes a folder a repository, for those that are new. Nothing is deleted, because it could be the
+    /// user who made one at the same moment. Returns the new names.
+    pub fn disarm(&self) -> Vec<PathBuf> {
+        let found = find(&self.project, usize::MAX, true).unwrap_or_default();
+        let new = found.into_iter().filter(|r| !self.before.contains(r));
+        new.filter_map(|r| {
+            let from = if is_git(&r) { r } else { r.join("HEAD") };
+            let folder = from.parent()?;
+            let name = from.file_name()?.to_str()?;
+            let free = |to: &PathBuf| to.symlink_metadata().is_err();
+            let to = (1..).map(|n| folder.join(format!("{name}.blocked-{n}"))).find(free)?;
+            make_open(folder);
+            std::fs::rename(&from, &to).ok()?;
+            Some(to)
+        })
+        .collect()
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.disarm();
+    }
 }
 
 /// What the command sees. Later mounts cover earlier ones.
@@ -386,6 +463,48 @@ mod tests {
         std::fs::create_dir(p.join("linked")).unwrap();
         std::os::unix::fs::symlink(dir.path(), p.join("linked/.git")).unwrap();
         assert!(repositories(&p).is_none(), "commands ask then");
+    }
+
+    #[tokio::test]
+    async fn a_repository_without_git_in_its_name_is_protected() {
+        let dir = project();
+        let bare = dir.path().join("p/fixtures/x");
+        std::fs::create_dir_all(bare.join("objects")).unwrap();
+        std::fs::write(bare.join("HEAD"), "ref: refs/heads/main").unwrap();
+        for command in [
+            "echo x > fixtures/x/config",
+            "mkdir fixtures/x/hooks",
+            "mv fixtures/x fixtures/y",
+            "mv fixtures other && echo x > other/x/config",
+        ] {
+            let (ok, text) = run(dir.path(), command).await;
+            assert!(!ok, "{command}: {text}");
+        }
+        assert!(bare.join("HEAD").exists() && !bare.join("config").exists());
+        let (ok, text) = run(dir.path(), "echo x > fixtures/note").await;
+        assert!(ok, "{text}");
+    }
+
+    #[test]
+    fn new_repositories_are_disarmed() {
+        let dir = project();
+        let p = dir.path().join("p");
+        let watch = Watch::start(&p).unwrap();
+        std::fs::create_dir_all(p.join("sub/.git/hooks")).unwrap();
+        std::fs::create_dir_all(p.join("hidden/.git")).unwrap();
+        std::fs::set_permissions(p.join("hidden"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::create_dir_all(p.join("bare/objects")).unwrap();
+        std::fs::write(p.join("bare/HEAD"), "").unwrap();
+        std::fs::create_dir(p.join("link")).unwrap();
+        std::os::unix::fs::symlink(dir.path(), p.join("link/.git")).unwrap();
+        std::fs::write(p.join("HEAD"), "only a file").unwrap();
+        assert_eq!(watch.disarm().len(), 4);
+        assert!(p.join("sub/.git.blocked-1/hooks").exists() && p.join("bare/HEAD.blocked-1").exists());
+        assert_eq!(repositories(&p).unwrap(), [p.join(".git"), p.join("deep/er/.git")]);
+        // The same when nobody waits for the end.
+        std::fs::create_dir(p.join("sub/.git")).unwrap();
+        drop(watch);
+        assert!(p.join("sub/.git.blocked-2").exists() && !p.join("sub/.git").exists());
     }
 
     #[test]

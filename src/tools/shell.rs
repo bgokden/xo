@@ -256,7 +256,18 @@ impl Tool for Bash {
     }
     async fn run_confined(&self, args: &Value, ctx: &Ctx) -> Option<Result<Confined>> {
         let mut cmd = sandbox::bash(args["command"].as_str()?, &ctx.cwd)?;
+        let watch = sandbox::Watch::new(&ctx.cwd);
         let out = finish(&mut cmd, args, ctx).await;
+        let made = watch.map_or(vec![], |w| w.disarm());
+        if let (Ok(out), false) = (&out, made.is_empty()) {
+            let names: Vec<_> = made.iter().map(|p| ctx.show(p)).collect();
+            return Some(Ok(Confined::Blocked(format!(
+                "{}\n[The command made a git repository, whose hooks could run later, outside the sandbox. It was \
+                 disarmed by renaming a part of it to {}]",
+                out.text,
+                names.join(", ")
+            ))));
+        }
         Some(out.map(|mut out| match (sandbox::blocked(&out.text), out.status) {
             (false, _) => Confined::Done(out),
             // A pipe or `|| true` can hide the failure, and then nobody is asked.
@@ -387,6 +398,16 @@ mod tests {
         }
         let slow = json!({"command": "sleep 5", "timeout": 1});
         assert_eq!(Bash.run_with_status(&slow, &ctx).await.unwrap().status, Status::Failed);
+    }
+
+    #[tokio::test]
+    async fn a_new_repository_is_not_left_behind() {
+        let (_d, ctx) = test_ctx();
+        std::fs::create_dir(ctx.cwd.join(".git")).unwrap();
+        let make = json!({"command": "mkdir -p sub && git init -q sub"});
+        let answer = Bash.run_confined(&make, &ctx).await.unwrap().unwrap();
+        assert!(matches!(answer, Confined::Blocked(_)));
+        assert!(!ctx.cwd.join("sub/.git").exists());
     }
 
     #[tokio::test]
