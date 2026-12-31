@@ -309,6 +309,7 @@ Each role has an ordered list of `backend/model` entries, on any mix of backends
 - **Only files that changed during the request are restored.** If you changed one of them afterwards, `/undo` stops and names it; `/undo anyway` overwrites it. What you change while the work is going on cannot be told apart.
 - **Failed work is not undone by itself,** because it is often nearly right and the next attempt builds on it. The only exception is after two attempts in a row that ran out of steps (see "Team"). This also puts back what you changed in these files in the meantime.
 - **Not saved:** files that git ignores, files over 10 MB, and what exceeds 1 GB in total. Databases, other folders and commits cannot be undone either.
+- **A symbolic link is saved as a link.** What it leads to is not saved, and never changed by `/undo`.
 - **What was there before is never deleted.** If a request makes git ignore less, or makes a large file small, files appear that no earlier state has. `/undo` only deletes files that would have been saved if they had existed, and names the others.
 - It reaches back to the start of the session. States older than two weeks are deleted.
 - The repository contains copies of the project's files, so only the user can open it. Settings and attributes that would run programs or change line ends are turned off.

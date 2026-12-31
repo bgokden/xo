@@ -1,7 +1,7 @@
 //! A hidden git repository with the state of the project before and after each
 //! request, to show what changed and to undo it. It lies in xo's own folder, so
 //! it works without git in the project and never touches the user's own.
-use crate::tools::{clip_head, project_files};
+use crate::tools::{clip_head, project_files_and_links};
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
 use std::os::unix::fs::DirBuilderExt;
@@ -141,14 +141,17 @@ impl History {
             let mut total = 0;
             let mut fits = |f: &String| {
                 let path = root.join(f);
-                let size = path.metadata().map_or(u64::MAX, |m| m.len());
+                // A link is saved as a link, wherever it leads.
+                let about = path.symlink_metadata();
+                let is_link = about.as_ref().is_ok_and(|m| m.is_symlink());
+                let size = about.map_or(u64::MAX, |m| m.len());
                 let ok =
                     size <= MAX_FILE && total + size <= MAX_TOTAL && !own.as_ref().is_some_and(|o| path.starts_with(o));
-                let ok = ok && std::fs::File::open(&path).is_ok();
+                let ok = ok && (is_link || std::fs::File::open(&path).is_ok());
                 total += if ok { size } else { 0 };
                 ok
             };
-            let mut files = project_files(&root, MAX_FILES + 1);
+            let mut files = project_files_and_links(&root, MAX_FILES + 1);
             let others = files.len() > MAX_FILES;
             files.truncate(MAX_FILES);
             let (files, not): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| fits(f));
@@ -204,13 +207,13 @@ impl History {
         let (rules, rest): (Vec<_>, Vec<_>) = files.iter().cloned().partition(|f| is_ignore_file(f));
         self.put_now(state, &rules).await?;
         let root = self.root.clone();
-        let visible = tokio::task::spawn_blocking(move || project_files(&root, usize::MAX)).await?;
+        let visible = tokio::task::spawn_blocking(move || project_files_and_links(&root, usize::MAX)).await?;
         let visible: HashSet<String> = visible.into_iter().collect();
         let mut left = Vec::new();
         let there = self.names_in(state).await?;
         let mut rest = rest;
         rest.retain(|f| {
-            if there.contains(f) || !self.root.join(f).exists() {
+            if there.contains(f) || self.root.join(f).symlink_metadata().is_err() {
                 return true;
             }
             let unsaved = self.unsaved();
@@ -446,6 +449,39 @@ mod tests {
         assert_eq!(p.get("big").as_deref(), Some("small now"), "its old contents are not known");
         assert_eq!((p.get(".gitignore").as_deref(), p.get("made")), (Some(".env\nbuild\n"), None));
         assert!(text.contains(".gitignore") && text.contains("big") && !text.contains(".env"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn links_come_back_and_are_not_followed() {
+        let p = project();
+        let (root, outside) = (p.dir.path().join("p"), p.dir.path().join("outside"));
+        let link = |to: &Path, name: &str| std::os::unix::fs::symlink(to, root.join(name)).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("a"), "theirs").unwrap();
+        for name in ["replaced", "deleted", "kept"] {
+            link(&outside.join("a"), name);
+        }
+        link(Path::new("nowhere"), "dangling");
+        p.put("folder/a", "mine");
+        p.begin("first").await;
+        ["replaced", "deleted", "dangling", "folder/a"].iter().for_each(|n| p.remove(n));
+        p.put("replaced", "a file");
+        std::fs::remove_dir(root.join("folder")).unwrap();
+        link(&outside, "folder");
+        link(&outside, "new");
+        p.history.close().await;
+        let target = |name: &str| std::fs::read_link(root.join(name)).ok();
+        p.history.undo(false).await.unwrap();
+        for name in ["replaced", "deleted", "kept"] {
+            assert_eq!(target(name), Some(outside.join("a")), "{name}");
+        }
+        assert_eq!((target("dangling"), target("new")), (Some("nowhere".into()), None));
+        assert_eq!((target("folder"), p.get("folder/a").as_deref()), (None, Some("mine")));
+        p.history.redo(false).await.unwrap();
+        assert_eq!((target("folder"), target("new")), (Some(outside.clone()), Some(outside.clone())));
+        assert_eq!((p.get("replaced").as_deref(), target("deleted")), (Some("a file"), None));
+        assert_eq!(std::fs::read_to_string(outside.join("a")).unwrap(), "theirs", "nothing outside is touched");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
     }
 
     #[tokio::test]

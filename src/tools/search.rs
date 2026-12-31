@@ -5,12 +5,17 @@ use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
 use ignore::WalkBuilder;
 
-/// A pattern without a slash matches file names at any depth.
 /// Up to `max` files of a project, as relative paths.
 pub fn project_files(root: &Path, max: usize) -> Vec<String> {
     files(root).take(max).map(|(_, rel)| rel.to_string_lossy().into_owned()).collect()
 }
 
+/// The same with symbolic links, which are listed but not followed.
+pub fn project_files_and_links(root: &Path, max: usize) -> Vec<String> {
+    walk(root, true).take(max).map(|(_, rel)| rel.to_string_lossy().into_owned()).collect()
+}
+
+/// A pattern without a slash matches file names at any depth.
 fn matcher(pattern: &str) -> Result<GlobMatcher> {
     let p = pattern.trim_start_matches("./");
     let p = if p.contains('/') { p.to_string() } else { format!("**/{p}") };
@@ -19,6 +24,10 @@ fn matcher(pattern: &str) -> Result<GlobMatcher> {
 
 /// Regular files under `root`, with their path relative to it.
 fn files(root: &Path) -> impl Iterator<Item = (PathBuf, PathBuf)> + use<> {
+    walk(root, false)
+}
+
+fn walk(root: &Path, links: bool) -> impl Iterator<Item = (PathBuf, PathBuf)> + use<> {
     let root = root.to_path_buf();
     WalkBuilder::new(&root)
         .hidden(false)
@@ -27,7 +36,7 @@ fn files(root: &Path) -> impl Iterator<Item = (PathBuf, PathBuf)> + use<> {
         .sort_by_file_path(|a, b| a.cmp(b))
         .build()
         .flatten()
-        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+        .filter(move |e| e.file_type().is_some_and(|t| t.is_file() || links && t.is_symlink()))
         .map(move |e| {
             let p = e.into_path();
             // The root may be a file itself.
