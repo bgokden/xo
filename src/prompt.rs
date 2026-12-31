@@ -114,10 +114,9 @@ what happens now and what should happen instead.";
 
 /// Added to `VERDICT` when notes are kept.
 pub const NOTE_DOWN: &str = " In notes, write down what someone who works here months from now must know and cannot see in \
-the code: a decision or a lasting wish of the user, or something that was tried and failed. Most requests need none, and \
+the code: a decision, or something that was tried and failed. The user's own rules are saved already. Most requests need none, and \
 never more than two. Do not describe what was changed, and never write down passwords or keys. For each one: note, one or \
-two sentences in English that make sense on their own, with the reason (\"..., because ...\"); from, \"user\" only if the \
-user said it; files, the paths it is about; because, the numbers of the earlier notes that are the reason for it; replaces, \
+two sentences in English that make sense on their own, with the reason (\"..., because ...\"); files, the paths it is about; because, the numbers of the earlier notes that are the reason for it; replaces, \
 the numbers of the earlier notes that are no longer true.";
 
 pub const EARLIER: &str =

@@ -432,6 +432,7 @@ async fn notes_reach_the_next_request() {
     assert!(o.settled().await, "{}", o.team.describe_plan());
     let notes = o.team.notes().unwrap().all();
     assert_eq!((notes.len(), notes[0].because.len()), (1, 0), "it links only to notes that exist");
+    assert!(notes[0].from == Source::Work, "a second look does not speak for the user");
     o.team.user_says("keep the undo data inside the project");
     assert!(o.settled().await, "{}", o.team.describe_plan());
     let (interface, worker) = (seen(&o.interface), seen(&o.worker));
@@ -452,7 +453,7 @@ async fn a_rule_of_the_user_is_noted_in_their_words() {
     let says = async |text: &str, words: &str, kind: &str, replaces: Value| {
         let answered = json!({"next": "answered"});
         let found = json!({"kind": kind, "words": words, "replaces": replaces});
-        o.interface.forms.lock().unwrap().extend([answered, found]);
+        o.interface.forms.lock().unwrap().extend([answered, found.clone(), found]);
         o.team.user_says(text);
         o.settled().await;
         // What a message did not need must not answer the next one.
@@ -487,7 +488,12 @@ async fn a_detail_of_a_task_is_not_noted_as_a_rule() {
     let rules = || o.team.notes().unwrap().all().into_iter().map(|n| n.text).collect::<Vec<_>>();
     let says = async |text: &str, words: &str, about: &str| {
         let found = json!({"kind": "lasting", "words": words, "replaces": []});
-        let forms = [json!({"next": "answered"}), found, json!({"about": about})];
+        let mut forms = vec![json!({"next": "answered"}), found];
+        if !rules().is_empty() {
+            // The question about earlier rules does not decide whether this is one.
+            forms.push(json!({"kind": "task", "words": "", "replaces": []}));
+        }
+        forms.push(json!({"about": about}));
         o.interface.forms.lock().unwrap().extend(forms);
         o.team.user_says(text);
         o.settled().await;

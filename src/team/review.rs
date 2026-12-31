@@ -25,29 +25,40 @@ impl Team {
         let message = clip_head(message, MAX_RULE_CHECK);
         let mut rules = notes.all();
         rules.retain(|n| n.from == Source::User);
-        let mut ask = prompt::RULE_CHECK.to_string();
-        let mut answer =
-            json!({"kind": {"type": "string", "enum": ["task", "talk", "lasting"]}, "words": {"type": "string"}});
-        if !rules.is_empty() {
-            let list: Vec<_> = rules.iter().map(|n| format!("{}. {}", n.id, n.text)).collect();
-            ask += &format!("\n\n{}\n\n# Earlier rules\n{}", prompt::RULES_TAKEN_BACK, list.join("\n"));
-            answer["replaces"] = json!({"type": "array", "items": {"type": "integer"}});
-        }
         let mut asker = self.agent(Role::Interface, "", Session::at(PathBuf::new()));
         asker.pinned = None;
         if !asker.ready(ui).await {
             return;
         }
-        ask += &format!("\n\n# The message\n{message}");
+        let answer =
+            json!({"kind": {"type": "string", "enum": ["task", "talk", "lasting"]}, "words": {"type": "string"}});
+        let ask = format!("{}\n\n# The message\n{message}", prompt::RULE_CHECK);
         // Without an answer, there is no note. That is no reason to bother the user.
-        let Ok(found) = asker.ask_json(&[Message::new("user", ask)], &object(answer)).await else { return };
+        let Ok(found) = asker.ask_json(&[Message::new("user", ask)], &object(answer.clone())).await else { return };
+        // Asked for both at once, small models miss rules as soon as there are earlier ones. Asked for nothing but the
+        // rules that are taken back, they find too many.
+        let mut replaces = vec![];
+        if !rules.is_empty() {
+            let list: Vec<_> = rules.iter().map(|n| format!("{}. {}", n.id, n.text)).collect();
+            let ask = format!(
+                "{}\n\n{}\n\n# Earlier rules\n{}\n\n# The message\n{message}",
+                prompt::RULE_CHECK,
+                prompt::RULES_TAKEN_BACK,
+                list.join("\n")
+            );
+            let mut answer = answer;
+            answer["replaces"] = json!({"type": "array", "items": {"type": "integer"}});
+            let taken = asker.ask_json(&[Message::new("user", ask)], &object(answer)).await.unwrap_or_default();
+            if taken["kind"] != "talk" {
+                replaces = taken["replaces"].as_array().cloned().unwrap_or_default();
+                replaces.retain(|id| rules.iter().any(|n| id.as_u64() == Some(n.id.into())));
+            }
+        }
         let plain = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut words = plain(found["words"].as_str().unwrap_or(""));
         let theirs = !words.is_empty() && plain(&message).contains(&words);
         // A task can take back an earlier rule too. Without the exact words for it, the whole message is the note.
-        let known = |id: &Value| rules.iter().any(|n| id.as_u64() == Some(n.id.into()));
-        let takes_back =
-            found["kind"] != "talk" && found["replaces"].as_array().is_some_and(|ids| ids.iter().any(known));
+        let takes_back = !replaces.is_empty();
         if takes_back && !theirs {
             words = plain(&message);
             while words.len() > MAX_NOTE {
@@ -68,7 +79,7 @@ impl Team {
                 return;
             }
         }
-        self.note_down(&json!({"note": words, "from": "user", "replaces": found["replaces"]}), &rules, ui).await;
+        self.note_down(Source::User, &json!({"note": words, "replaces": replaces}), &rules, ui).await;
     }
 
     /// The files that differ from `before` by whatever means, and the state now.
@@ -101,7 +112,7 @@ impl Team {
         }
         let verdict = verdict?;
         for note in verdict["notes"].as_array().into_iter().flatten().take(MAX_NOTES) {
-            self.note_down(note, &known, ui).await;
+            self.note_down(Source::Work, note, &known, ui).await;
         }
         let field = |p: &Value, k: &str| p[k].as_str().unwrap_or("").trim().to_string();
         let problems = verdict["problems"].as_array().into_iter().flatten().filter(|p| !field(p, "problem").is_empty());
@@ -149,7 +160,6 @@ impl Team {
             let numbers = json!({"type": "array", "items": {"type": "integer"}});
             let note = object(json!({
                 "note": {"type": "string"},
-                "from": {"type": "string", "enum": ["user", "work"]},
                 "files": {"type": "array", "items": {"type": "string"}},
                 "because": numbers,
                 "replaces": numbers,
@@ -166,8 +176,9 @@ impl Team {
         }
     }
 
-    /// Save a note from a second look. It can only link to notes that it was shown.
-    pub(super) async fn note_down(&self, given: &Value, known: &[Note], ui: &mut AgentUi) {
+    /// Save a note. It can only link to notes that the model was shown. The model does not say who it is from, because
+    /// it took its own remarks for the user's words, and those must be followed.
+    pub(super) async fn note_down(&self, from: Source, given: &Value, known: &[Note], ui: &mut AgentUi) {
         let Some(notes) = self.notes.clone() else { return };
         let list = |k: &str| given[k].as_array().cloned().unwrap_or_default();
         let ids = |k: &str| -> Vec<u32> {
@@ -176,7 +187,7 @@ impl Team {
         };
         let note = Note {
             text: given["note"].as_str().unwrap_or("").into(),
-            from: if given["from"] == "user" { Source::User } else { Source::Work },
+            from,
             because: ids("because"),
             replaces: ids("replaces"),
             ..Default::default()
