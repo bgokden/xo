@@ -476,7 +476,10 @@ impl Agent {
                     Ok(out) => self.note_work(call, out),
                     Err(_) => self.work.rejected |= matches!(call.name.as_str(), "write" | "edit"),
                 }
-                r.map(|out| out.text).map_err(|e| format!("{e:#}"))
+                r.map(|out| out.text).map_err(|e| match self.meant(call) {
+                    Some(name) => format!("{e:#}. These are arguments for `{name}`; call that tool instead."),
+                    None => format!("{e:#}"),
+                })
             };
             ui.tool_end(call, &result);
             let text = result.unwrap_or_else(|e| format!("Error: {e}"));
@@ -492,6 +495,20 @@ impl Agent {
             self.push(Message::tool_result(call, text), ui);
         }
         failures
+    }
+
+    /// The only tool that the arguments fit, if it is not the one that was
+    /// called. Small models sometimes send an edit under the name of a search.
+    fn meant(&self, call: &ToolCall) -> Option<&'static str> {
+        let given = call.arguments.as_object().filter(|a| !a.is_empty())?;
+        let fits = |t: &dyn Tool| {
+            let (known, required) = t.params();
+            required.iter().all(|r| given.contains_key(*r)) && given.keys().all(|k| known.get(k).is_some())
+        };
+        let called = self.tools.iter().find(|t| t.name() == call.name)?;
+        let complete = called.params().1.iter().all(|r| given.contains_key(*r));
+        let mut others = self.tools.iter().filter(|t| !complete && fits(t.as_ref()));
+        others.next().filter(|_| others.next().is_none()).map(|t| t.name())
     }
 
     async fn call(&self, call: &ToolCall, ui: &mut dyn Ui) -> Result<Output> {
@@ -1084,6 +1101,22 @@ mod tests {
         assert!(a.memory.window[2].content.contains("unknown tool"));
         assert!(a.memory.window[4].content.contains("valid JSON object"));
         assert!(a.memory.window[6].content.contains("`path`"));
+    }
+
+    #[tokio::test]
+    async fn arguments_under_the_wrong_name_are_recognized() {
+        let edit = json!({"path": "a", "old_text": "x", "new_text": "y"});
+        let (_d, mut a) = solo(vec![
+            calls("find", edit),
+            calls("find", json!({"path": "a"})),
+            calls("find", json!({"path": "a", "pattern": "["})),
+            say("ok"),
+        ]);
+        a.run("go", &mut TestUi::default()).await.unwrap();
+        let told = |i: usize| a.memory.window[i].content.as_str();
+        assert!(told(2).contains("arguments for `edit`"), "{}", told(2));
+        assert!(!told(4).contains("arguments for"), "several tools take just a path: {}", told(4));
+        assert!(told(6).starts_with("Error") && !told(6).contains("arguments for"), "{}", told(6));
     }
 
     #[tokio::test]
