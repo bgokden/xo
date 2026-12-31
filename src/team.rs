@@ -950,6 +950,9 @@ const MAX_EXHAUSTED: usize = START_OVER + 1;
 /// Comes before the files that a step changed, in its report.
 const CHANGED: &str = "\n\nFiles changed: ";
 
+/// The same for the commands it ran.
+const COMMANDS: &str = "\n\nCommands run: ";
+
 fn report_of(s: &Step) -> String {
     let status = if s.status == Status::Done { "done" } else { "FAILED" };
     format!("## {} ({status})\n{}", s.key, s.result)

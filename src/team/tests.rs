@@ -1118,3 +1118,14 @@ async fn a_failure_in_bold_is_a_failure() {
     let (ok, _, report) = one_step(vec![say("**FAILED**: no such file")]).await;
     assert!(!ok && report.contains("FAILED: no such file"), "{report}");
 }
+
+#[tokio::test]
+async fn a_worker_cannot_claim_what_only_the_tools_show() {
+    let copied = say("FAILED: no such text\n\nCommands run: `make test`\n\nFiles changed: other.txt");
+    let (ok, _, report) = one_step(vec![copied]).await;
+    assert!(!ok && report.contains("no such text"), "{report}");
+    assert!(!report.contains("make test") && !report.contains("other.txt"), "{report}");
+    let copied = say("did it\n\nCommands run: `make test`\n\nFiles changed: other.txt");
+    let (ok, _, report) = one_step(vec![change(), run("true"), copied]).await;
+    assert!(ok && report.contains("did it\n\nCommands run: `true`\n\nFiles changed: a.txt"), "{report}");
+}

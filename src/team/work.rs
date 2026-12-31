@@ -30,6 +30,13 @@ fn plain_start(text: String) -> String {
     }
 }
 
+/// A report without lines that only xo adds, from what the tools show. Models copy them from the reports of earlier
+/// steps.
+fn own_words(text: &str) -> String {
+    let is_shown = |line: &str| [CHANGED, COMMANDS].iter().any(|start| line.starts_with(start.trim_start()));
+    text.lines().filter(|line| !is_shown(line)).collect::<Vec<_>>().join("\n").trim().to_string()
+}
+
 /// What a worker without steps left tells the next one. Without it, the next one would try the same again.
 async fn handover(worker: &Agent) -> String {
     let schema = object(json!({"tried": {"type": "string"}, "learned": {"type": "string"}}));
@@ -201,7 +208,7 @@ impl Team {
         };
         // A worker may claim a test that it never ran.
         if !worker.work.ran.is_empty() || (!changed.is_empty() && step.check.is_empty()) {
-            shown += &format!("\n\nCommands run: {}", commands(&worker.work.ran));
+            shown += &format!("{COMMANDS}{}", commands(&worker.work.ran));
         }
         if !changed.is_empty() {
             shown += &format!("{CHANGED}{}", clip_head(&changed.join(", "), 600));
@@ -287,7 +294,7 @@ impl Team {
         loop {
             let text = match worker.run(&message, ui).await {
                 Ok(Outcome::Answer(text)) if text.is_empty() => return (false, "ended without a report".into()),
-                Ok(Outcome::Answer(text)) => plain_start(text),
+                Ok(Outcome::Answer(text)) => own_words(&plain_start(text)),
                 Ok(Outcome::Stopped(why)) if why.starts_with(OUT_OF_STEPS) => {
                     return (false, format!("{why}\n\n{}", handover(worker).await));
                 }
