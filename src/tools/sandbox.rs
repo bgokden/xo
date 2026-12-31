@@ -114,13 +114,47 @@ fn bubblewrap(project: &Path, home: &Path) -> Option<(Command, PathBuf)> {
     std::fs::create_dir_all(&temp).ok()?;
     let hidden = [real(config::config_dir()), real(data)];
     let mut c = Command::new(BWRAP);
-    c.args(mounts(project, home, &real(temp), &hidden, &own_programs(home)));
+    c.args(mounts(project, home, &real(temp), &hidden, &own_programs(home), &repositories(project)?));
     c.env("TMPDIR", "/tmp");
     Some((c, "/tmp".into()))
 }
 
+/// How many files are looked at to find the repositories in a project.
+const MAX_ENTRIES: usize = 300_000;
+
+/// Every `.git` in the project, such as those of submodules. None if that cannot be said for sure.
+fn repositories(project: &Path) -> Option<Vec<PathBuf>> {
+    let (mut found, mut open, mut seen) = (Vec::new(), vec![project.to_path_buf()], 0);
+    while let Some(folder) = open.pop() {
+        // What cannot be read here cannot be read by the command either.
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            seen += 1;
+            let kind = entry.file_type().ok()?;
+            match entry.file_name() == ".git" {
+                // It leads somewhere else, which would stay open.
+                true if kind.is_symlink() => return None,
+                true => found.push(entry.path()),
+                false if kind.is_dir() => open.push(entry.path()),
+                false => {}
+            }
+        }
+        if seen > MAX_ENTRIES {
+            return None;
+        }
+    }
+    found.sort();
+    Some(found)
+}
+
 /// What the command sees. Later mounts cover earlier ones.
-fn mounts(project: &Path, home: &Path, temp: &Path, hidden: &[PathBuf], programs: &[PathBuf]) -> Vec<OsString> {
+fn mounts(
+    project: &Path,
+    home: &Path,
+    temp: &Path,
+    hidden: &[PathBuf],
+    programs: &[PathBuf],
+    repositories: &[PathBuf],
+) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
     let mut add = |parts: &[&std::ffi::OsStr]| args.extend(parts.iter().map(|p| p.to_os_string()));
     // No network but its own, and nothing that can reach the user's other programs.
@@ -142,8 +176,10 @@ fn mounts(project: &Path, home: &Path, temp: &Path, hidden: &[PathBuf], programs
     // Other programs keep sockets in the shared folder, so commands get their own.
     add(&["--bind".as_ref(), temp.as_ref(), "/tmp".as_ref()]);
     add(&["--bind".as_ref(), project.as_ref(), project.as_ref()]);
-    let git = project.join(".git");
-    add(&["--ro-bind".as_ref(), git.as_ref(), git.as_ref()]);
+    // Git hooks run later, outside the sandbox.
+    for git in repositories {
+        add(&["--ro-bind".as_ref(), git.as_ref(), git.as_ref()]);
+    }
     for path in hidden.iter().filter(|p| p.exists()) {
         add(&["--tmpfs".as_ref(), path.as_ref()]);
     }
@@ -174,6 +210,7 @@ mod tests {
         std::fs::create_dir_all(&target).unwrap();
         let dir = tempfile::Builder::new().prefix("sandbox-").tempdir_in(target).unwrap();
         std::fs::create_dir_all(dir.path().join("p/.git/hooks")).unwrap();
+        std::fs::create_dir_all(dir.path().join("p/deep/er/.git/hooks")).unwrap();
         std::fs::write(dir.path().join("secret"), "private").unwrap();
         dir
     }
@@ -211,6 +248,10 @@ mod tests {
             "echo x > .git/hooks/pre-commit",
             "echo x > .GIT/hooks/pre-commit",
             "mv .git git",
+            "echo x > deep/er/.git/hooks/pre-commit",
+            "rm -r deep/er/.git",
+            "mv deep/er/.git deep/er/git",
+            "mv deep/er deep/other && echo x > deep/other/.git/hooks/pre-commit",
             "ls ~",
             "launchctl submit -l xo.sandbox.test -- /usr/bin/true",
             "defaults write xo.sandbox.test a 1",
@@ -225,6 +266,8 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(dir.path().join("secret")).unwrap(), "private");
         assert_eq!(std::fs::read_dir(dir.path().join("p/.git/hooks")).unwrap().count(), 0);
+        let nested = ["er", "other"].map(|n| dir.path().join("p/deep").join(n).join(".git/hooks"));
+        assert_eq!(nested.iter().flat_map(std::fs::read_dir).map(|hooks| hooks.count()).collect::<Vec<_>>(), [0]);
     }
 
     #[tokio::test]
@@ -239,7 +282,14 @@ mod tests {
     #[test]
     fn later_mounts_protect_what_earlier_ones_open() {
         let p = Path::new;
-        let args = mounts(p("/home/u/p"), p("/home/u"), p("/home/u/d/tmp"), &["/".into()], &["/home/u/bin".into()]);
+        let args = mounts(
+            p("/home/u/p"),
+            p("/home/u"),
+            p("/home/u/d/tmp"),
+            &["/".into()],
+            &["/home/u/bin".into()],
+            &["/home/u/p/.git".into()],
+        );
         let args: Vec<_> = args.iter().map(|a| a.to_str().unwrap()).collect();
         let text = args.join(" ");
         let at = |part: &str| text.find(part).unwrap_or_else(|| panic!("{part} is missing: {text}"));
@@ -248,6 +298,21 @@ mod tests {
         assert!(at("--ro-bind-try /home/u/bin") < at("--bind /home/u/p /home/u/p"));
         assert!(at("--bind /home/u/p /home/u/p") < at("--ro-bind /home/u/p/.git /home/u/p/.git"));
         assert!(at("--unshare-all") == 0 && text.ends_with("--tmpfs / --"));
+    }
+
+    #[test]
+    fn every_repository_in_the_project_is_found() {
+        let dir = project();
+        let p = dir.path().join("p");
+        // A submodule has a file in place of the folder.
+        std::fs::create_dir(p.join("sub")).unwrap();
+        std::fs::write(p.join("sub/.git"), "gitdir: ../.git/modules/sub").unwrap();
+        std::os::unix::fs::symlink(dir.path(), p.join("loop")).unwrap();
+        assert_eq!(repositories(&p).unwrap(), [p.join(".git"), p.join("deep/er/.git"), p.join("sub/.git")]);
+        std::os::unix::fs::symlink(dir.path(), p.join("loop.git")).unwrap();
+        std::fs::create_dir(p.join("linked")).unwrap();
+        std::os::unix::fs::symlink(dir.path(), p.join("linked/.git")).unwrap();
+        assert!(repositories(&p).is_none(), "commands ask then");
     }
 
     #[test]
