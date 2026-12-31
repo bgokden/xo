@@ -88,10 +88,12 @@ const GROUPS: [&str; 11] = ["compose", "exec", "image", "issue", "mod", "pip", "
 const RUNS_OTHERS: [&str; 9] = ["bash", "doas", "env", "nohup", "sh", "sudo", "time", "xargs", "zsh"];
 
 /// Programs that run a script. Allowing one script does not allow all of them.
-const INTERPRETERS: [&str; 9] = ["bun", "deno", "lua", "node", "perl", "php", "python", "python3", "ruby"];
+/// Their names can end in a version, such as `python3.12`.
+const INTERPRETERS: [&str; 8] = ["bun", "deno", "lua", "node", "perl", "php", "python", "ruby"];
 
 /// What `find` can do beside finding.
-const FIND_ACTS: [&str; 8] = ["-delete", "-exec", "-execdir", "-fls", "-fprint", "-fprint0", "-fprintf", "-ok"];
+const FIND_ACTS: [&str; 9] =
+    ["-delete", "-exec", "-execdir", "-fls", "-fprint", "-fprint0", "-fprintf", "-ok", "-okdir"];
 
 fn is_simple(command: &str) -> bool {
     command.chars().all(|ch| ch.is_alphanumeric() || " _-./:=,@+%".contains(ch))
@@ -108,7 +110,8 @@ fn approval_key(command: &str) -> String {
     if RUNS_OTHERS.contains(&name) || (name == "find" && c.split_whitespace().any(|w| FIND_ACTS.contains(&w))) {
         return exact;
     }
-    if INTERPRETERS.contains(&name) && !BY_SUBCOMMAND.contains(&name) {
+    let unversioned = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    if INTERPRETERS.contains(&unversioned) && !BY_SUBCOMMAND.contains(&name) {
         return match (words.next(), words.next()) {
             (Some("-m"), Some(module)) if !module.starts_with('-') => format!("bash:{prog} -m {module}"),
             (Some(script), _) if !script.starts_with('-') => format!("bash:{prog} {script}"),
@@ -232,6 +235,25 @@ mod tests {
         assert_eq!(approval_key("git -c a.b=c log"), "bash:git -c a.b=c log");
         for c in ["cargo test && rm -rf x", "cargo $(x)", "cargo a\nrm b", "X=1 cargo", "ls > f", "ls ~"] {
             assert_eq!(approval_key(c), format!("bash:{c}"));
+        }
+    }
+
+    #[test]
+    fn always_does_not_reach_further_than_what_was_shown() {
+        // What was approved with "always", and what comes later.
+        for (approved, later, fine) in [
+            ("find . -name x", "find src -name y", true),
+            ("find . -name x", "find . -name x -delete", false),
+            ("find . -name x", "find . -exec rm {} +", false),
+            ("find . -name x", "find . -okdir rm x", false),
+            ("find . -name x -delete", "find . -name x -delete", true),
+            ("/usr/bin/find . -name x", "/usr/bin/find . -delete", false),
+            ("python3.12 a.py", "python3.12 a.py --all", true),
+            ("python3.12 a.py", "python3.12 b.py", false),
+            ("python3 -m pytest", "python3 -m pip install x", false),
+            ("node a.js", "node b.js", false),
+        ] {
+            assert_eq!(approval_key(approved) == approval_key(later), fine, "{approved} -> {later}");
         }
     }
 
