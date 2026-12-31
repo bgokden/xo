@@ -1,11 +1,20 @@
 //! Commands that run without asking, because they cannot do much harm: they
 //! change only the project and temporary files, and have no internet.
-//! The rules are in `sandbox.sb`. Only macOS for now; elsewhere xo keeps asking.
+//! On macOS the rules are in `sandbox.sb`. On Linux, bubblewrap shows the
+//! command a file system of its own. Where neither works, xo keeps asking.
 use crate::config;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::OnceLock;
 use tokio::process::Command;
 
 const PROGRAM: &str = "/usr/bin/sandbox-exec";
+const BWRAP: &str = "/usr/bin/bwrap";
+
+/// What can be read in the home folder on Linux. `sandbox.sb` has its own list.
+const TOOLCHAINS: [&str; 9] =
+    [".cargo", ".rustup", "go", ".nvm", ".pyenv", ".local/bin", ".local/share/uv", ".gitconfig", ".gitignore"];
 
 /// Caches that would otherwise be in the home folder.
 const CACHES: [(&str, &str); 4] =
@@ -15,7 +24,8 @@ const CACHES: [(&str, &str); 4] =
 const SECRET: [&str; 5] = ["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL"];
 
 /// What programs print when the sandbox stopped them.
-const BLOCKED: [&str; 10] = [
+const BLOCKED: [&str; 11] = [
+    "read-only file system",
     "operation not permitted",
     "could not resolve",
     "couldn't resolve",
@@ -32,11 +42,34 @@ fn real(path: PathBuf) -> PathBuf {
     path.canonicalize().unwrap_or(path)
 }
 
+/// The user's own programs, which may be scripts in the home folder.
+fn own_programs(home: &Path) -> Vec<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path).map(real).filter(|p| p.starts_with(home) && p != home).collect()
+}
+
 /// `command` for bash in the sandbox, or None where there is none.
 pub fn bash(command: &str, project: &Path) -> Option<Command> {
     let home = real(config::home());
     // With the home folder as the project, everything in it would be open.
-    if !cfg!(target_os = "macos") || !Path::new(PROGRAM).exists() || home.starts_with(project) {
+    if home.starts_with(project) {
+        return None;
+    }
+    let (mut c, temp) = if cfg!(target_os = "macos") { seatbelt(project, home)? } else { bubblewrap(project, &home)? };
+    c.args(["bash", "-c", command]).current_dir(project);
+    for (name, _) in std::env::vars_os() {
+        let upper = name.to_string_lossy().to_uppercase();
+        if SECRET.iter().any(|s| upper.contains(s)) {
+            c.env_remove(name);
+        }
+    }
+    c.envs(CACHES.map(|(name, dir)| (name, temp.join("xo-cache").join(dir))));
+    Some(c)
+}
+
+/// The start of a command in the macOS sandbox, and its temporary folder.
+fn seatbelt(project: &Path, home: PathBuf) -> Option<(Command, PathBuf)> {
+    if !Path::new(PROGRAM).exists() {
         return None;
     }
     let temp = real(std::env::temp_dir());
@@ -47,29 +80,75 @@ pub fn bash(command: &str, project: &Path) -> Option<Command> {
         ("CONFIG".into(), real(config::config_dir())),
         ("DATA".into(), real(config::data_dir())),
     ];
-    // The user's own programs, which may be scripts in the home folder.
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let own = std::env::split_paths(&path).map(real).filter(|p| p.starts_with(&home) && *p != home);
-    for (i, folder) in own.enumerate() {
+    for (i, folder) in own_programs(&home).into_iter().enumerate() {
         rules += &format!("(allow file-read-data (subpath (param \"PATH{i}\")))\n");
         folders.push((format!("PATH{i}"), folder));
     }
     folders.push(("HOME".into(), home));
     let mut c = Command::new(PROGRAM);
     for (name, folder) in folders {
-        let mut value = std::ffi::OsString::from(name + "=");
+        let mut value = OsString::from(name + "=");
         value.push(folder);
         c.arg("-D").arg(value);
     }
-    c.args(["-p", &rules, "bash", "-c", command]).current_dir(project);
-    for (name, _) in std::env::vars_os() {
-        let upper = name.to_string_lossy().to_uppercase();
-        if SECRET.iter().any(|s| upper.contains(s)) {
-            c.env_remove(name);
+    c.args(["-p", &rules]);
+    Some((c, temp))
+}
+
+/// The start of a command in bubblewrap, and its temporary folder.
+fn bubblewrap(project: &Path, home: &Path) -> Option<(Command, PathBuf)> {
+    // Installed is not enough: some systems do not let users create namespaces.
+    static WORKS: OnceLock<bool> = OnceLock::new();
+    let works = || {
+        let mut c = std::process::Command::new(BWRAP);
+        c.args(["--unshare-all", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "true"]);
+        c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        c.status().is_ok_and(|s| s.success())
+    };
+    // Without `.git`, a command could create one with hooks that run later, outside.
+    if !project.join(".git").exists() || !*WORKS.get_or_init(works) {
+        return None;
+    }
+    let data = config::data_dir();
+    let temp = data.join("tmp");
+    std::fs::create_dir_all(&temp).ok()?;
+    let hidden = [real(config::config_dir()), real(data)];
+    let mut c = Command::new(BWRAP);
+    c.args(mounts(project, home, &real(temp), &hidden, &own_programs(home)));
+    c.env("TMPDIR", "/tmp");
+    Some((c, "/tmp".into()))
+}
+
+/// What the command sees. Later mounts cover earlier ones.
+fn mounts(project: &Path, home: &Path, temp: &Path, hidden: &[PathBuf], programs: &[PathBuf]) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::new();
+    let mut add = |parts: &[&std::ffi::OsStr]| args.extend(parts.iter().map(|p| p.to_os_string()));
+    // No network but its own, and nothing that can reach the user's other programs.
+    add(&["--unshare-all".as_ref(), "--die-with-parent".as_ref(), "--new-session".as_ref()]);
+    add(&["--ro-bind".as_ref(), "/".as_ref(), "/".as_ref()]);
+    add(&["--dev".as_ref(), "/dev".as_ref(), "--proc".as_ref(), "/proc".as_ref()]);
+    // Sockets of services such as Docker, which would do the work outside.
+    add(&["--tmpfs".as_ref(), "/run".as_ref()]);
+    add(&["--tmpfs".as_ref(), home.as_ref()]);
+    for path in TOOLCHAINS.iter().map(|t| home.join(t)).chain(programs.iter().cloned()) {
+        add(&["--ro-bind-try".as_ref(), path.as_ref(), path.as_ref()]);
+    }
+    for name in ["credentials", "credentials.toml"] {
+        let path = home.join(".cargo").join(name);
+        if path.exists() {
+            add(&["--ro-bind".as_ref(), "/dev/null".as_ref(), path.as_ref()]);
         }
     }
-    c.envs(CACHES.map(|(name, dir)| (name, temp.join("xo-cache").join(dir))));
-    Some(c)
+    // Other programs keep sockets in the shared folder, so commands get their own.
+    add(&["--bind".as_ref(), temp.as_ref(), "/tmp".as_ref()]);
+    add(&["--bind".as_ref(), project.as_ref(), project.as_ref()]);
+    let git = project.join(".git");
+    add(&["--ro-bind".as_ref(), git.as_ref(), git.as_ref()]);
+    for path in hidden.iter().filter(|p| p.exists()) {
+        add(&["--tmpfs".as_ref(), path.as_ref()]);
+    }
+    add(&["--".as_ref()]);
+    args
 }
 
 /// Whether commands in `project` can run in the sandbox.
@@ -83,7 +162,7 @@ pub fn blocked(output: &str) -> bool {
     BLOCKED.iter().any(|b| output.contains(b))
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::tools::shell::exec;
@@ -92,6 +171,7 @@ mod tests {
     /// A project outside the temporary folders, which are always open.
     fn project() -> tempfile::TempDir {
         let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        std::fs::create_dir_all(&target).unwrap();
         let dir = tempfile::Builder::new().prefix("sandbox-").tempdir_in(target).unwrap();
         std::fs::create_dir_all(dir.path().join("p/.git/hooks")).unwrap();
         std::fs::write(dir.path().join("secret"), "private").unwrap();
@@ -134,7 +214,12 @@ mod tests {
             "ls ~",
             "launchctl submit -l xo.sandbox.test -- /usr/bin/true",
             "defaults write xo.sandbox.test a 1",
+            "ls /run/* /var/run/docker.sock | grep .",
         ] {
+            // These services only exist on one of the systems.
+            if cfg!(target_os = "macos") == command.contains("/run/") {
+                continue;
+            }
             let (ok, text) = run(dir.path(), command).await;
             assert!(!ok, "{command}: {text}");
         }
@@ -149,6 +234,20 @@ mod tests {
         assert!(!run(dir.path(), "exec 3<>/dev/tcp/1.1.1.1/80").await.0);
         let (ok, text) = run(dir.path(), "curl -sS -m 5 https://example.com").await;
         assert!(!ok && blocked(&text), "{text}");
+    }
+
+    #[test]
+    fn later_mounts_protect_what_earlier_ones_open() {
+        let p = Path::new;
+        let args = mounts(p("/home/u/p"), p("/home/u"), p("/home/u/d/tmp"), &["/".into()], &["/home/u/bin".into()]);
+        let args: Vec<_> = args.iter().map(|a| a.to_str().unwrap()).collect();
+        let text = args.join(" ");
+        let at = |part: &str| text.find(part).unwrap_or_else(|| panic!("{part} is missing: {text}"));
+        assert!(at("--ro-bind / /") < at("--tmpfs /home/u"));
+        assert!(at("--tmpfs /home/u") < at("--ro-bind-try /home/u/bin"));
+        assert!(at("--ro-bind-try /home/u/bin") < at("--bind /home/u/p /home/u/p"));
+        assert!(at("--bind /home/u/p /home/u/p") < at("--ro-bind /home/u/p/.git /home/u/p/.git"));
+        assert!(at("--unshare-all") == 0 && text.ends_with("--tmpfs / --"));
     }
 
     #[test]
