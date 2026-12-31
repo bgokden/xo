@@ -1080,6 +1080,8 @@ async fn failing_tests_count_whatever_they_print() {
                 0,
             );
             o.team.setup.shared.permissions.auto.store(true, std::sync::atomic::Ordering::Relaxed);
+            // On Linux, only a repository gets a sandbox.
+            std::fs::create_dir(o.cwd.join(".git")).unwrap();
             o.team.user_says("go");
             let ok = o.settled().await;
             assert!(!ok && seen(&o.manager)[1].contains("x (FAILED)"), "{word} {check}: {}", seen(&o.manager)[1]);
