@@ -4,7 +4,7 @@
 //! command a file system of its own. Where neither works, xo keeps asking.
 use crate::config;
 use std::ffi::OsString;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
@@ -204,7 +204,12 @@ fn make_open(folder: &Path) {
 /// finds and disarms it when the command has ended, also when it was cancelled.
 pub struct Watch {
     project: PathBuf,
-    before: Vec<PathBuf>,
+    before: Vec<(u64, u64)>,
+}
+
+/// Stays the same when a folder is moved, which a command may do. What is in it was closed all the time.
+fn identity(repository: &PathBuf) -> Option<(u64, u64)> {
+    repository.symlink_metadata().ok().map(|m| (m.dev(), m.ino()))
 }
 
 impl Watch {
@@ -214,14 +219,15 @@ impl Watch {
     }
 
     fn start(project: &Path) -> Option<Self> {
-        Some(Self { project: project.into(), before: find(project, MAX_ENTRIES, false)? })
+        let before = find(project, MAX_ENTRIES, false)?.iter().filter_map(identity).collect();
+        Some(Self { project: project.into(), before })
     }
 
     /// Rename what makes a folder a repository, for those that are new. Nothing is deleted, because it could be the
     /// user who made one at the same moment. Returns the new names.
     pub fn disarm(&self) -> Vec<PathBuf> {
         let found = find(&self.project, usize::MAX, true).unwrap_or_default();
-        let new = found.into_iter().filter(|r| !self.before.contains(r));
+        let new = found.into_iter().filter(|r| identity(r).is_none_or(|id| !self.before.contains(&id)));
         new.filter_map(|r| {
             let from = if is_git(&r) { r } else { r.join("HEAD") };
             let folder = from.parent()?;
@@ -480,8 +486,11 @@ mod tests {
             let (ok, text) = run(dir.path(), command).await;
             assert!(!ok, "{command}: {text}");
         }
-        assert!(bare.join("HEAD").exists() && !bare.join("config").exists());
-        let (ok, text) = run(dir.path(), "echo x > fixtures/note").await;
+        // On Linux, the folder around it can move, but what is in it stays closed.
+        let moved = dir.path().join("p/other/x");
+        let bare = if cfg!(target_os = "linux") && moved.exists() { moved } else { bare };
+        assert!(bare.join("HEAD").exists() && !bare.join("config").exists() && !bare.join("hooks").exists());
+        let (ok, text) = run(dir.path(), "mkdir -p fixtures && echo x > fixtures/note").await;
         assert!(ok, "{text}");
     }
 
@@ -490,6 +499,7 @@ mod tests {
         let dir = project();
         let p = dir.path().join("p");
         let watch = Watch::start(&p).unwrap();
+        std::fs::rename(p.join("deep"), p.join("moved")).unwrap();
         std::fs::create_dir_all(p.join("sub/.git/hooks")).unwrap();
         std::fs::create_dir_all(p.join("hidden/.git")).unwrap();
         std::fs::set_permissions(p.join("hidden"), std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -500,7 +510,7 @@ mod tests {
         std::fs::write(p.join("HEAD"), "only a file").unwrap();
         assert_eq!(watch.disarm().len(), 4);
         assert!(p.join("sub/.git.blocked-1/hooks").exists() && p.join("bare/HEAD.blocked-1").exists());
-        assert_eq!(repositories(&p).unwrap(), [p.join(".git"), p.join("deep/er/.git")]);
+        assert_eq!(repositories(&p).unwrap(), [p.join(".git"), p.join("moved/er/.git")]);
         // The same when nobody waits for the end.
         std::fs::create_dir(p.join("sub/.git")).unwrap();
         drop(watch);
