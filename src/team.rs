@@ -19,7 +19,7 @@ use crate::history::{History, State, listed};
 use crate::mail::{Activity, Busy, Inbox, Outbox, channel};
 use crate::memory::Memory;
 use crate::models::Role;
-use crate::notes::{Note, Notes, Source};
+use crate::notes::{MAX_NOTE, Note, Notes, Source};
 use crate::plan::{Plan, Reach, Size, Status, Step};
 use crate::prompt;
 use crate::recall;

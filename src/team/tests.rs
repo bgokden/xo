@@ -447,7 +447,7 @@ async fn notes_reach_the_next_request() {
 
 #[tokio::test]
 async fn a_rule_of_the_user_is_noted_in_their_words() {
-    let o = direct(vec![say("fine"); 6], vec![], vec![]);
+    let o = direct(vec![say("fine"); 12], vec![], vec![]);
     let rules = || o.team.notes().unwrap().all().into_iter().map(|n| n.text).collect::<Vec<_>>();
     let says = async |text: &str, words: &str, kind: &str, replaces: Value| {
         let answered = json!({"next": "answered"});
@@ -463,6 +463,20 @@ async fn a_rule_of_the_user_is_noted_in_their_words() {
     assert_eq!(rules().len(), 1, "what the user did not say is not noted");
     says("Tabs are fine from now on.", "Tabs are fine from now on.", "lasting", json!([1, 7])).await;
     assert_eq!(rules(), ["Tabs are fine from now on."]);
+    says("Why do we use tabs?", "", "talk", json!([2])).await;
+    says("Fix the  footer.", "", "task", json!([7])).await;
+    assert_eq!(
+        rules(),
+        ["Tabs are fine from now on."],
+        "a question, or a rule that does not exist, takes nothing back"
+    );
+    says("Change the parser so that it refuses  tabs.", "", "task", json!([2])).await;
+    assert_eq!(rules(), ["Change the parser so that it refuses tabs."], "a task can take back a rule");
+    says("Use spaces. Fix the footer.", "Use spaces.", "task", json!([3])).await;
+    assert_eq!(rules(), ["Use spaces."]);
+    let long = format!("Use tabs again. {}", "Many other words. ".repeat(60));
+    says(&long, "", "task", json!([4])).await;
+    assert!(rules().len() == 1 && rules()[0].starts_with("Use tabs again."), "{:?}", rules());
 }
 
 #[tokio::test]

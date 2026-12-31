@@ -42,8 +42,18 @@ impl Team {
         // Without an answer, there is no note. That is no reason to bother the user.
         let Ok(found) = asker.ask_json(&[Message::new("user", ask)], &object(answer)).await else { return };
         let plain = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-        let words = plain(found["words"].as_str().unwrap_or(""));
-        if found["kind"] != "lasting" || words.is_empty() || !plain(&message).contains(&words) {
+        let mut words = plain(found["words"].as_str().unwrap_or(""));
+        let theirs = !words.is_empty() && plain(&message).contains(&words);
+        // A task can take back an earlier rule too. Without the exact words for it, the whole message is the note.
+        let known = |id: &Value| rules.iter().any(|n| id.as_u64() == Some(n.id.into()));
+        let takes_back =
+            found["kind"] != "talk" && found["replaces"].as_array().is_some_and(|ids| ids.iter().any(known));
+        if takes_back && !theirs {
+            words = plain(&message);
+            while words.len() > MAX_NOTE {
+                words.truncate(words.rfind(' ').unwrap_or(0));
+            }
+        } else if !takes_back && (found["kind"] != "lasting" || !theirs) {
             return;
         }
         self.note_down(&json!({"note": words, "from": "user", "replaces": found["replaces"]}), &rules, ui).await;

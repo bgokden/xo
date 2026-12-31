@@ -25,7 +25,7 @@ const MAX_SHOWN: usize = 4;
 /// Notes from the user shown at once. With more, the closest ones.
 const MAX_RULES: usize = 8;
 /// Bytes of one note. Longer ones are not notes but reports.
-const MAX_NOTE: usize = 400;
+pub const MAX_NOTE: usize = 400;
 
 /// Who a note comes from. The user's word counts more than what xo found out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
