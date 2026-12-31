@@ -57,6 +57,8 @@ pub struct Permissions {
     /// From the settings. `bash:cargo` covers all of its subcommands there, but not after "always" for a plain `cargo`.
     configured: Vec<String>,
     declined: Mutex<HashSet<String>>,
+    /// Approved commands that the sandbox has blocked before, so they need not try it again.
+    outside: Mutex<HashSet<String>>,
 }
 
 impl Permissions {
@@ -68,6 +70,7 @@ impl Permissions {
             approved: Mutex::new(configured.iter().cloned().collect()),
             configured,
             declined: Default::default(),
+            outside: Default::default(),
         }
     }
 
@@ -86,6 +89,11 @@ impl Permissions {
             || approved.contains(key)
             || key.split_once(':').is_some_and(|(t, _)| approved.contains(t))
             || self.configured.iter().any(|c| crate::tools::covers(c, key))
+    }
+
+    /// Whether to try the sandbox first. Approval is no reason to give up its protection where that works.
+    fn confines(&self, key: &str) -> bool {
+        self.is_auto() && !self.yolo && !self.outside.lock().unwrap().contains(key)
     }
 
     pub fn allow(&self, key: impl Into<String>) {
@@ -541,11 +549,10 @@ impl Agent {
             Some(t) => t.access(args, &self.ctx),
         };
         ui.tool_start(call, if let Ok(Access::Ask { preview, .. }) = &access { preview } else { "" });
-        if let Access::Ask { key, mut preview } = access?
-            && !self.shared.permissions.allows(&key)
-        {
+        if let Access::Ask { key, mut preview } = access? {
+            let permissions = &self.shared.permissions;
             let mut printed = None;
-            if let Some(t) = tool.filter(|_| self.shared.permissions.is_auto())
+            if let Some(t) = tool.filter(|_| permissions.confines(&key))
                 && let Some(result) = t.run_confined(args, &self.ctx).await
             {
                 match result? {
@@ -558,19 +565,26 @@ impl Agent {
                     }
                 }
             }
-            let path = args["path"].as_str().unwrap_or("");
-            match ui.confirm(&key, &format!("{} {path}\n{preview}", call.name)).await {
-                Answer::Yes => {}
-                Answer::Always => self.shared.permissions.allow(key),
-                Answer::No(why) => {
-                    return match printed {
-                        // It did run, and failed. The sandbox may have nothing to do with that.
-                        Some(printed) => {
-                            Ok(Output { text: Declined(why + &printed).to_string(), status: Status::Failed })
-                        }
-                        None => Err(Declined(why).into()),
-                    };
+            if !permissions.allows(&key) {
+                let path = args["path"].as_str().unwrap_or("");
+                match ui.confirm(&key, &format!("{} {path}\n{preview}", call.name)).await {
+                    Answer::Yes => {}
+                    Answer::Always => permissions.allow(key.clone()),
+                    Answer::No(why) => {
+                        return match printed {
+                            // It did run, and failed. The sandbox may have nothing to do with that.
+                            Some(printed) => {
+                                Ok(Output { text: Declined(why + &printed).to_string(), status: Status::Failed })
+                            }
+                            None => Err(Declined(why).into()),
+                        };
+                    }
                 }
+            } else if printed.is_some() {
+                ui.notice("it failed in the sandbox and runs again without, as you allowed");
+            }
+            if printed.is_some() && permissions.allows(&key) {
+                permissions.outside.lock().unwrap().insert(key);
             }
         }
         match tool {
@@ -1314,6 +1328,31 @@ mod tests {
         let results: Vec<_> = a.memory.window.iter().filter(|m| m.role == "tool").map(|m| &m.content).collect();
         assert!(results[1] == "x" && results[2].contains("exit status: 3"), "{results:?}");
         assert!(results[3].contains("declined") && results[3].contains("Could not resolve"), "{results:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn approved_commands_leave_the_sandbox_only_if_they_must() {
+        // Only possible outside, and it leaves a line in `runs` each time.
+        let must = "echo x >> runs; mkdir -p r$$/.git";
+        let may = "mkdir -p q/.git || true";
+        let bash = |command: &str| calls("bash", json!({"command": command}));
+        for yolo in [false, true] {
+            let script = vec![bash(may), bash(must), bash(must), say("done")];
+            let (d, mut a) = agent(vec![(Role::Main, target("near", "m", Script::new(script)))]);
+            let shared = Arc::get_mut(&mut a.shared).unwrap();
+            shared.permissions.yolo = yolo;
+            shared.permissions.auto.store(true, Ordering::Relaxed);
+            shared.permissions.allow("bash");
+            let mut ui = TestUi::default();
+            a.run("go", &mut ui).await.unwrap();
+            assert!(ui.asked.is_empty(), "{:?}", ui.asked);
+            assert_eq!(d.path().join("q/.git").exists(), yolo, "it works in the sandbox, so it stays there");
+            // Blocked once, and then outside at once.
+            let runs = std::fs::read_to_string(d.path().join("runs")).unwrap().lines().count();
+            let told = ui.notices.iter().filter(|n| n.contains("as you allowed")).count();
+            assert_eq!((runs, told), if yolo { (2, 0) } else { (3, 1) }, "{:?}", ui.notices);
+        }
     }
 
     #[tokio::test]

@@ -35,7 +35,7 @@ Without a configured model, xo picks the largest installed one that supports too
 
 xo is an early version. Before you rely on it:
 
-- **An approved command runs with all your rights.** Approving `python3 build.py` with "always" allows that script with any arguments, also after it has changed.
+- **An approved command runs with all your rights.** Approving `python3 build.py` with "always" allows that script with any arguments, also after it has changed. With `--auto`, it tries the sandbox first and leaves it only if it is blocked there.
 - **The sandbox needs macOS, or bubblewrap on Linux** (`/usr/bin/bwrap`, and a system that lets users create namespaces). Without it, or in a project without `.git`, commands ask first, and `--auto` does not change that. Windows is not supported.
 - **Hosted models see your files.** With a hosted backend, the conversation goes there, including the contents of files that were read.
 - **More agents are not always better.** In our last comparison, on six small tasks with GPT-6 Luna, one agent on its own (`--solo`) got 16 of 18 runs right, and the team 14 of 18. That is too few runs to rank them, but it shows no benefit on small tasks.
