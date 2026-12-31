@@ -208,7 +208,7 @@ pub struct Watch {
 }
 
 /// Stays the same when a folder is moved, which a command may do. What is in it was closed all the time.
-fn identity(repository: &PathBuf) -> Option<(u64, u64)> {
+fn identity(repository: &Path) -> Option<(u64, u64)> {
     repository.symlink_metadata().ok().map(|m| (m.dev(), m.ino()))
 }
 
@@ -219,7 +219,7 @@ impl Watch {
     }
 
     fn start(project: &Path) -> Option<Self> {
-        let before = find(project, MAX_ENTRIES, false)?.iter().filter_map(identity).collect();
+        let before = find(project, MAX_ENTRIES, false)?.iter().filter_map(|r| identity(r)).collect();
         Some(Self { project: project.into(), before })
     }
 
