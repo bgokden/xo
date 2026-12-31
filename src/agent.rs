@@ -10,7 +10,7 @@ use crate::models::{Models, Role};
 use crate::provider::{Request, is_rejection, is_transient};
 use crate::session::Session;
 use crate::target::{Candidate, Target};
-use crate::tools::{Access, Confined, Ctx, Tool, clip_head, clip_middle};
+use crate::tools::{Access, Confined, Ctx, Output, Status, Tool, clip_head, clip_middle};
 use crate::types::{Message, ToolCall, est_tokens};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -473,21 +473,28 @@ impl Agent {
                     Err(_) => failures += 1,
                 }
                 match &r {
-                    Ok(text) => self.note_work(call, text),
+                    Ok(out) => self.note_work(call, out),
                     Err(_) => self.work.rejected |= matches!(call.name.as_str(), "write" | "edit"),
                 }
-                r.map_err(|e| format!("{e:#}"))
+                r.map(|out| out.text).map_err(|e| format!("{e:#}"))
             };
             ui.tool_end(call, &result);
             let text = result.unwrap_or_else(|e| format!("Error: {e}"));
-            let text = clip_head(&text, room.max(500));
+            let max = room.max(500);
+            if text.len() > max
+                && let Some(path) = call.arguments["path"].as_str().filter(|_| call.name == "read")
+            {
+                // It reads as if it had seen all of this, but it did not.
+                self.ctx.resolve(path).iter().for_each(|p| self.ctx.seen.forget_lines(p));
+            }
+            let text = clip_head(&text, max);
             room = room.saturating_sub(text.len());
             self.push(Message::tool_result(call, text), ui);
         }
         failures
     }
 
-    async fn call(&self, call: &ToolCall, ui: &mut dyn Ui) -> Result<String> {
+    async fn call(&self, call: &ToolCall, ui: &mut dyn Ui) -> Result<Output> {
         let tool = self.tools.iter().find(|t| t.name() == call.name);
         let filled = match tool {
             Some(t) => self.fill(t.as_ref(), ui).await?,
@@ -529,11 +536,11 @@ impl Agent {
         }
         match tool {
             Some(t) => {
-                let mut out = t.run(args, &self.ctx).await?;
+                let mut out = t.run_with_status(args, &self.ctx).await?;
                 if let (Some(about), "read" | "edit" | "write", Some(file)) =
                     (&self.ctx.about, t.name(), args["path"].as_str())
                 {
-                    out += &about(file);
+                    out.text += &about(file);
                 }
                 Ok(out)
             }
@@ -548,16 +555,15 @@ impl Agent {
         let call = ToolCall { id: "check".into(), name: "bash".into(), arguments };
         let result = self.call(&call, ui).await;
         let check = match &result {
-            Ok(text) if !crate::tools::failed(text) => Check::Passed,
-            // 126 and 127: the command does not exist or is not a program.
-            Ok(text) if text.ends_with("[exit status: 126]") || text.ends_with("[exit status: 127]") => {
-                Check::Unusable(text.clone())
-            }
-            Ok(text) => Check::Failed(text.clone()),
+            Ok(out) => match out.status {
+                Status::Fine => Check::Passed,
+                Status::Failed => Check::Failed(out.text.clone()),
+                Status::Unusable => Check::Unusable(out.text.clone()),
+            },
             Err(e) if e.is::<Declined>() => Check::Declined,
             Err(e) => Check::Unusable(format!("{e:#}")),
         };
-        ui.tool_end(&call, &result.map_err(|e| format!("{e:#}")));
+        ui.tool_end(&call, &result.map(|out| out.text).map_err(|e| format!("{e:#}")));
         check
     }
 
@@ -652,7 +658,7 @@ impl Agent {
     }
 
     /// Keep track of what a successful call did.
-    fn note_work(&mut self, call: &ToolCall, result: &str) {
+    fn note_work(&mut self, call: &ToolCall, out: &Output) {
         match call.name.as_str() {
             "write" | "edit" => {
                 let path = call.arguments["path"].as_str().unwrap_or("");
@@ -664,7 +670,7 @@ impl Agent {
                 self.work.rejected = false;
             }
             "bash" => {
-                self.work.failure = crate::tools::failed(result).then(|| result.to_string());
+                self.work.failure = (out.status != Status::Fine).then(|| out.text.clone());
                 self.work.untested = false;
                 let command = call.arguments["command"].as_str().unwrap_or_default().to_string();
                 self.work.ran.retain(|(c, _)| *c != command);

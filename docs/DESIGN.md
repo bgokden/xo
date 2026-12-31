@@ -196,7 +196,7 @@ A shell command can touch any file, and tests should not see half-finished edits
 - If no running step has that file, it is added to the list. No model is asked.
 - If another step has it, the change is refused. The worker does what it can without it and reports. Its step then goes back to waiting, with the file on its list, and continues when the file is free. It gives up its other files meanwhile. So no step ever waits while it holds something, and two steps cannot block each other.
 
-There are no read locks. Workers read far more files than they change, so read locks would leave little that can run in parallel. Instead, `write` refuses to replace a file that the worker has not read, or that changed since it did. `edit` does not need this, because it only applies where the old text still is.
+There are no read locks. Workers read far more files than they change, so read locks would leave little that can run in parallel. Instead, `write` refuses to replace a file that the worker has not read completely, or that changed since it did. What counts are the lines it was shown, so a long file that was cut off does not pass. `edit` does not need this, because it only applies where the old text still is.
 
 Small files with one purpose make all this work better: fewer steps want the same file, and reading one costs less. The instructions for planning and for workers ask for them in new code, but not for splitting existing files.
 

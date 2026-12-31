@@ -77,7 +77,7 @@ impl Tool for Read {
     async fn run(&self, args: &Value, ctx: &Ctx) -> Result<String> {
         let path = ctx.resolve(req_str(args, "path")?)?;
         let text = read_text(&path)?;
-        ctx.seen.note(&path, &text);
+        ctx.seen.note(&path, &text, 0..0);
         if text.is_empty() {
             return Ok("[empty file]".into());
         }
@@ -88,11 +88,13 @@ impl Tool for Read {
         }
         let limit = opt_usize(args, "limit").unwrap_or(2000).max(1);
         let (mut out, mut last) = (String::new(), start - 1);
+        let mut cut = 0; // lines shown only in part
         for line in text.lines().skip(start - 1).take(limit) {
             if out.len() + line.len() > ctx.max_output {
                 if out.is_empty() {
                     out = clip_head(line, ctx.max_output) + "\n";
                     last += 1;
+                    cut = 1;
                 }
                 break;
             }
@@ -100,6 +102,7 @@ impl Tool for Read {
             out.push('\n');
             last += 1;
         }
+        ctx.seen.note(&path, &text, start - 1..last - cut);
         if start > 1 || last < total {
             out.push_str(&format!("[lines {start}-{last} of {total}"));
             if last < total {
@@ -129,6 +132,14 @@ fn check_current(path: &Path, text: &str, ctx: &Ctx) -> Result<()> {
     }
     if !ctx.seen.is_current(path, text) {
         bail!("{} has changed since you read it. Read it again, and keep what others changed", ctx.show(path));
+    }
+    if let Some(line) = ctx.seen.unread(path, text) {
+        bail!(
+            "{} has {} lines and you have not read all of them. Use edit to change a part, or read on with offset={} first",
+            ctx.show(path),
+            text.lines().count(),
+            line + 1
+        );
     }
     Ok(())
 }
@@ -175,7 +186,7 @@ impl Tool for Write {
             check_current(&path, old, ctx)?;
         }
         let problem = ctx.checks.write(&path, old.as_deref(), content).await?;
-        ctx.seen.note(&path, content);
+        ctx.seen.note_all(&path, content);
         let lines = content.lines().count();
         Ok(format!("wrote {} ({lines} lines){}", ctx.show(&path), warning(problem)))
     }
@@ -287,10 +298,7 @@ impl Tool for Edit {
     async fn run(&self, args: &Value, ctx: &Ctx) -> Result<String> {
         let (path, old, new) = self.plan(args, ctx)?;
         let problem = ctx.checks.write(&path, Some(&old), &new).await?;
-        // Unless it knew the file as it was, it still has to read the rest.
-        if ctx.seen.is_current(&path, &old) {
-            ctx.seen.note(&path, &new);
-        }
+        ctx.seen.note_edit(&path, &old, &new);
         let shown = surroundings(&old, &new);
         Ok(format!("edited {}. It now reads:\n{shown}{}", ctx.show(&path), warning(problem)))
     }
@@ -391,6 +399,50 @@ mod tests {
         Write.run(&args, &ctx).await.unwrap();
         std::fs::write(ctx.cwd.join("empty"), "").unwrap();
         Write.run(&json!({"path": "empty", "content": "x"}), &ctx).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_file_is_only_replaced_once_all_of_it_was_read() {
+        let (_dir, mut ctx) = crate::tools::test_ctx();
+        ctx.max_output = 100;
+        let file = ctx.cwd.join("a.txt");
+        let write = json!({"path": "a.txt", "content": "new\n"});
+        let read = |offset: usize, limit: usize| json!({"path": "a.txt", "offset": offset, "limit": limit});
+        let edit = |old: &str, new: &str| json!({"path": "a.txt", "old_text": old, "new_text": new});
+        let refused = |ctx: &Ctx| Write.access(&write, ctx).err().map(|e| e.to_string()).unwrap_or_default();
+        let text = (1..=30).map(|i| format!("line {i}\n")).collect::<String>();
+        std::fs::write(&file, &text).unwrap();
+
+        // The output limit cuts it off, although the whole file was asked for.
+        let shown = Read.run(&json!({"path": "a.txt"}), &ctx).await.unwrap();
+        assert!(shown.ends_with("[lines 1-13 of 30; continue with offset=14]"), "{shown}");
+        assert!(refused(&ctx).contains("offset=14"), "{}", refused(&ctx));
+        assert!(Write.run(&write, &ctx).await.is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+
+        // Parts add up in any order, but not across a gap.
+        Read.run(&read(25, 6), &ctx).await.unwrap();
+        assert!(refused(&ctx).contains("offset=14"));
+        Read.run(&read(14, 11), &ctx).await.unwrap();
+        assert_eq!(refused(&ctx), "");
+        // An edit keeps that, and a change by someone else ends it.
+        Edit.run(&edit("line 3\n", "three\n"), &ctx).await.unwrap();
+        assert_eq!(refused(&ctx), "");
+        std::fs::write(&file, &text).unwrap();
+        assert!(refused(&ctx).contains("has changed"));
+        assert_eq!(ctx.seen.outdated(), std::slice::from_ref(&file));
+        assert!(refused(&ctx).contains("offset=1 "), "being told is not reading");
+
+        // An edit does not need the whole file, and does not show it either.
+        let (_dir, mut ctx) = crate::tools::test_ctx();
+        ctx.max_output = 100;
+        std::fs::write(ctx.cwd.join("a.txt"), &text).unwrap();
+        Edit.run(&edit("line 3\n", "three\n"), &ctx).await.unwrap();
+        assert!(refused(&ctx).contains("not read all"));
+        // Nor does a line that is too long to be shown.
+        std::fs::write(ctx.cwd.join("a.txt"), "x".repeat(500)).unwrap();
+        Read.run(&json!({"path": "a.txt"}), &ctx).await.unwrap();
+        assert!(refused(&ctx).contains("not read all"));
     }
 
     #[test]

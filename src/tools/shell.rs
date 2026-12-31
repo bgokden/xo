@@ -120,12 +120,6 @@ pub fn covers(allowed: &str, key: &str) -> bool {
     allowed.starts_with("bash:") && rest.is_some_and(is_simple)
 }
 
-/// Whether a result of `bash` shows that the command failed.
-pub fn failed(result: &str) -> bool {
-    let last = result.lines().last().unwrap_or("");
-    ["[exit status: ", "[signal: ", "[killed after "].iter().any(|s| last.starts_with(s)) && last.ends_with(']')
-}
-
 pub struct Bash;
 
 #[async_trait]
@@ -150,6 +144,9 @@ impl Tool for Bash {
         Ok(Access::Ask { key: approval_key(command), preview: format!("$ {command}") })
     }
     async fn run(&self, args: &Value, ctx: &Ctx) -> Result<String> {
+        Ok(self.run_with_status(args, ctx).await?.text)
+    }
+    async fn run_with_status(&self, args: &Value, ctx: &Ctx) -> Result<Output> {
         let mut cmd = Command::new("bash");
         cmd.arg("-c").arg(req_str(args, "command")?).current_dir(&ctx.cwd);
         finish(&mut cmd, args, ctx).await
@@ -157,30 +154,36 @@ impl Tool for Bash {
     async fn run_confined(&self, args: &Value, ctx: &Ctx) -> Option<Result<Confined>> {
         let mut cmd = sandbox::bash(args["command"].as_str()?, &ctx.cwd)?;
         let out = finish(&mut cmd, args, ctx).await;
-        Some(out.map(|out| match (sandbox::blocked(&out), failed(&out)) {
-            (true, true) => Confined::Blocked(out),
+        Some(out.map(|mut out| match (sandbox::blocked(&out.text), out.status) {
+            (false, _) => Confined::Done(out),
             // A pipe or `|| true` can hide the failure, and then nobody is asked.
-            (true, false) => Confined::Done(
-                out + "\n[The sandbox may have blocked something. If that matters, run \
-                the command again so that it fails; the user is then asked to allow it.]",
-            ),
-            _ => Confined::Done(out),
+            (true, Status::Fine) => {
+                out.text += "\n[The sandbox may have blocked something. If that matters, run \
+                    the command again so that it fails; the user is then asked to allow it.]";
+                Confined::Done(out)
+            }
+            (true, _) => Confined::Blocked(out.text),
         }))
     }
 }
 
 /// Run a command and describe how it ended.
-async fn finish(cmd: &mut Command, args: &Value, ctx: &Ctx) -> Result<String> {
+async fn finish(cmd: &mut Command, args: &Value, ctx: &Ctx) -> Result<Output> {
     let secs = opt_usize(args, "timeout").unwrap_or(120).clamp(1, 3600);
-    let (status, text) = exec(cmd, Duration::from_secs(secs as u64)).await?;
-    let mut out = clip_tail(text.trim_end(), ctx.max_output);
-    match status {
-        None => out.push_str(&format!("\n[killed after {secs}s timeout]")),
-        Some(s) if !s.success() => out.push_str(&format!("\n[{s}]")),
-        Some(_) if out.is_empty() => out.push_str("[no output]"),
+    let (ended, text) = exec(cmd, Duration::from_secs(secs as u64)).await?;
+    let mut text = clip_tail(text.trim_end(), ctx.max_output);
+    match ended {
+        None => text.push_str(&format!("\n[killed after {secs}s timeout]")),
+        Some(s) if !s.success() => text.push_str(&format!("\n[{s}]")),
+        Some(_) if text.is_empty() => text.push_str("[no output]"),
         Some(_) => {}
     }
-    Ok(out)
+    let status = match ended.map(|s| (s.success(), s.code())) {
+        Some((true, _)) => Status::Fine,
+        Some((_, Some(126 | 127))) => Status::Unusable,
+        _ => Status::Failed,
+    };
+    Ok(Output { text, status })
 }
 
 #[cfg(test)]
@@ -206,6 +209,23 @@ mod tests {
         for c in ["cargo test && rm -rf x", "cargo $(x)", "cargo a\nrm b", "X=1 cargo", "ls > f", "ls ~"] {
             assert_eq!(approval_key(c), format!("bash:{c}"));
         }
+    }
+
+    #[tokio::test]
+    async fn the_status_does_not_depend_on_what_is_printed() {
+        let (_d, ctx) = test_ctx();
+        for (command, status) in [
+            ("echo '[exit status: 1]'", Status::Fine),
+            ("echo '[killed after 1s timeout]'", Status::Fine),
+            ("echo all good; exit 1", Status::Failed),
+            ("kill -9 $$", Status::Failed),
+            ("no-such-program", Status::Unusable),
+        ] {
+            let out = Bash.run_with_status(&json!({"command": command}), &ctx).await.unwrap();
+            assert_eq!(out.status, status, "{command}: {}", out.text);
+        }
+        let slow = json!({"command": "sleep 5", "timeout": 1});
+        assert_eq!(Bash.run_with_status(&slow, &ctx).await.unwrap().status, Status::Failed);
     }
 
     #[tokio::test]

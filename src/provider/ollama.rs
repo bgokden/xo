@@ -91,7 +91,7 @@ impl Provider for Ollama {
                 reply.output_tokens = n("eval_count");
                 reply.truncated = v["done_reason"].as_str() == Some("length");
                 let ns = n("eval_duration");
-                reply.tokens_per_sec = (ns > 0).then(|| reply.output_tokens as f64 * 1e9 / ns as f64);
+                reply.tokens_per_sec = (ns > 0).then_some(reply.output_tokens as f64 * 1e9 / ns as f64);
             }
             Ok(!done)
         })

@@ -12,12 +12,13 @@ pub use check::Checks;
 pub use fs::read_text;
 pub use sandbox::available as has_sandbox;
 pub use search::project_files;
-pub use shell::{covers, exec, failed};
+pub use shell::{covers, exec};
 pub use web::Links;
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -33,7 +34,7 @@ pub struct Ctx {
     pub repos: PathBuf,
     /// Asked before a file is changed, when others may be changing files too.
     pub claim: Option<Claim>,
-    /// Files as this agent last saw them, by hash.
+    /// Files as this agent last saw them.
     pub seen: Seen,
     /// Web addresses from the user or a search, shared by all agents.
     pub links: Arc<Links>,
@@ -48,8 +49,15 @@ pub type About = Arc<dyn Fn(&str) -> String + Send + Sync>;
 /// Reserves a file for an agent, or says why that is not possible.
 pub type Claim = Arc<dyn Fn(&Path) -> Result<()> + Send + Sync>;
 
+/// A file as an agent last saw it.
+struct Known {
+    hash: u64,
+    /// The lines it has read of this version, counted from 0.
+    lines: Vec<Range<usize>>,
+}
+
 #[derive(Clone, Default)]
-pub struct Seen(Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>>);
+pub struct Seen(Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, Known>>>);
 
 impl Seen {
     fn hash(text: &str) -> u64 {
@@ -59,27 +67,66 @@ impl Seen {
         h.finish()
     }
 
-    fn note(&self, path: &Path, text: &str) {
-        self.0.lock().unwrap().insert(path.into(), Self::hash(text));
+    /// The agent has read `lines` of the file, which now contains `text`.
+    fn note(&self, path: &Path, text: &str, lines: Range<usize>) {
+        let hash = Self::hash(text);
+        let mut known = self.0.lock().unwrap();
+        match known.get_mut(path).filter(|k| k.hash == hash) {
+            Some(k) => k.lines.push(lines),
+            None => {
+                known.insert(path.into(), Known { hash, lines: vec![lines] });
+            }
+        }
+    }
+
+    fn note_all(&self, path: &Path, text: &str) {
+        self.note(path, text, 0..text.lines().count());
+    }
+
+    /// The agent changed the file from `old` to `new`. If it had not read all of
+    /// it, line numbers have moved, so it starts over.
+    fn note_edit(&self, path: &Path, old: &str, new: &str) {
+        if !self.is_current(path, old) {
+            return; // It still has to hear about the change that someone else made.
+        }
+        match self.unread(path, old) {
+            None => self.note_all(path, new),
+            Some(_) => self.note(path, new, 0..0),
+        }
+    }
+
+    /// The agent did not get to see what it read last.
+    pub fn forget_lines(&self, path: &Path) {
+        if let Some(k) = self.0.lock().unwrap().get_mut(path) {
+            k.lines.clear();
+        }
     }
 
     fn knows(&self, path: &Path) -> bool {
         self.0.lock().unwrap().contains_key(path)
     }
 
+    /// The first line of `text`, counted from 0, that the agent has not read.
+    fn unread(&self, path: &Path, text: &str) -> Option<usize> {
+        let mut lines = self.0.lock().unwrap().get(path).map_or(vec![], |k| k.lines.clone());
+        lines.sort_by_key(|r| r.start);
+        let next = lines.iter().fold(0, |next, r| if r.start <= next { next.max(r.end) } else { next });
+        (next < text.lines().count()).then_some(next)
+    }
+
     /// Files that are not as the agent last saw them. Each change is reported once.
     pub fn outdated(&self) -> Vec<PathBuf> {
         let mut known = self.0.lock().unwrap();
         let mut found = Vec::new();
-        known.retain(|path, hash| {
+        known.retain(|path, k| {
             let now = std::fs::read(path).ok().map(|b| Self::hash(&String::from_utf8_lossy(&b)));
-            if now == Some(*hash) {
+            if now == Some(k.hash) {
                 return true;
             }
             found.push(path.clone());
             // A deleted file is not known any more.
-            now.is_some_and(|now| {
-                *hash = now;
+            now.is_some_and(|hash| {
+                *k = Known { hash, lines: vec![] };
                 true
             })
         });
@@ -89,7 +136,7 @@ impl Seen {
 
     /// Whether `text` is what the agent knows, if it knows the file at all.
     fn is_current(&self, path: &Path, text: &str) -> bool {
-        self.0.lock().unwrap().get(path).is_none_or(|h| *h == Self::hash(text))
+        self.0.lock().unwrap().get(path).is_none_or(|k| k.hash == Self::hash(text))
     }
 }
 
@@ -102,9 +149,26 @@ pub enum Access {
     },
 }
 
+/// How a command ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Status {
+    #[default]
+    Fine,
+    Failed,
+    /// It does not exist or is not a program.
+    Unusable,
+}
+
+/// What a tool says, and how the command ended if it ran one.
+#[derive(Debug)]
+pub struct Output {
+    pub text: String,
+    pub status: Status,
+}
+
 /// The outcome of a confined run.
 pub enum Confined {
-    Done(String),
+    Done(Output),
     /// It failed, probably because of what it was not allowed to do.
     Blocked(String),
 }
@@ -147,6 +211,10 @@ pub trait Tool: Send + Sync {
     /// returned to the model and the tool does not run.
     fn access(&self, args: &Value, ctx: &Ctx) -> Result<Access>;
     async fn run(&self, args: &Value, ctx: &Ctx) -> Result<String>;
+    /// Like `run`, for a tool that runs commands and knows how they ended.
+    async fn run_with_status(&self, args: &Value, ctx: &Ctx) -> Result<Output> {
+        Ok(Output { text: self.run(args, ctx).await?, status: Status::Fine })
+    }
     /// Run where it cannot do harm, so that nobody has to be asked. None if
     /// that is not possible.
     async fn run_confined(&self, _args: &Value, _ctx: &Ctx) -> Option<Result<Confined>> {
