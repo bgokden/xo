@@ -240,6 +240,10 @@ fn replace(text: &str, old: &str, new: &str, all: bool) -> Result<String> {
             }
             Ok(lines[..i].concat() + &mid + &lines[end..].concat())
         }
+        [_, _, ..] => bail!(
+            "old_text occurs {} times, apart from spaces at the end of lines; include more surrounding lines",
+            hits.len()
+        ),
         _ if text.matches(&unescape(old)).count() == 1 => Ok(text.replace(&unescape(old), &unescape(new))),
         _ => bail!("old_text was not found; read the file again and copy the text exactly, including indentation"),
     }
@@ -375,6 +379,8 @@ mod tests {
         // Trailing whitespace is forgiven; indentation is not.
         assert_eq!(replace("x  \n  y\nz\n", "x\n  y", "q", false).unwrap(), "q\nz\n");
         assert!(replace("  y\n", "y \n", "q", false).is_err());
+        let twice = replace("x  \ny\nx \ny\n", "x\ny", "q", false).unwrap_err().to_string();
+        assert!(twice.contains("2 times"), "{twice}");
         // Line breaks written as \\n count only when that finds the text.
         assert_eq!(replace("a\nb\nc\n", "a\\nb", "a\\nq", false).unwrap(), "a\nq\nc\n");
         assert_eq!(replace("print('\\n')\n", "'\\n'", "'\\n\\n'", false).unwrap(), "print('\\n\\n')\n");

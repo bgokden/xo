@@ -34,6 +34,12 @@ fn dir_for(base: &Path, cwd: &Path) -> PathBuf {
     base.join("sessions").join(slug.trim_start_matches('-'))
 }
 
+/// A crash can leave half a character at the end, which must not cost the rest.
+fn read(path: &Path) -> Result<String> {
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 impl Session {
     /// The file is only created once something is recorded.
     pub fn create(base: &Path, cwd: &Path) -> Self {
@@ -53,7 +59,7 @@ impl Session {
     }
 
     pub fn last_plan(path: &Path) -> Option<Plan> {
-        let text = std::fs::read_to_string(path).ok()?;
+        let text = read(path).ok()?;
         text.lines().rev().find_map(|l| match serde_json::from_str(l) {
             Ok(Record::Plan(p)) => Some(p),
             _ => None,
@@ -76,8 +82,7 @@ impl Session {
 
     /// All messages ever recorded, including those that were folded.
     pub fn messages(path: &Path) -> Vec<Message> {
-        let text = std::fs::read(path).unwrap_or_default();
-        let records = String::from_utf8_lossy(&text);
+        let records = read(path).unwrap_or_default();
         let message = |l: &str| match serde_json::from_str(l) {
             Ok(Record::Message(m)) => Some(m),
             _ => None,
@@ -92,7 +97,7 @@ impl Session {
     }
 
     pub fn open(path: PathBuf) -> Result<(Self, Memory)> {
-        let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        let text = read(&path)?;
         let mut memory = Memory::default();
         for line in text.lines() {
             // A crash can leave a torn line; skip it rather than lose the session.
@@ -147,7 +152,7 @@ mod tests {
         s.append(&Message::new("user", "old")).unwrap();
         s.append(&Message::new("assistant", "new")).unwrap();
         s.fold(1, "summary").unwrap();
-        s.file.as_mut().unwrap().write_all(b"{\"mess").unwrap();
+        s.file.as_mut().unwrap().write_all(b"{\"mess\xc3").unwrap();
         let path = Session::latest(base.path(), cwd).unwrap();
         let (mut s, m) = Session::open(path.clone()).unwrap();
         assert_eq!((m.summary.as_str(), &m.window[..]), ("summary", &[Message::new("assistant", "new")][..]));

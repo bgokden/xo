@@ -154,8 +154,20 @@ impl Plan {
 
     /// Whether `a` comes before `b`, directly or through other steps.
     fn precedes(&self, a: &str, b: &str) -> bool {
-        // Cycles are rejected when steps are added, so this ends.
-        self.get(b).is_some_and(|s| s.depends_on.iter().any(|d| d == a || self.precedes(a, d)))
+        let mut before: Vec<&str> = Vec::new();
+        let mut open = vec![b];
+        while let Some(key) = open.pop() {
+            for d in self.get(key).into_iter().flat_map(|s| &s.depends_on) {
+                if d == a {
+                    return true;
+                }
+                if !before.contains(&d.as_str()) {
+                    before.push(d);
+                    open.push(d);
+                }
+            }
+        }
+        false
     }
 
     /// Limiting a step to its files only helps when another change could run
@@ -536,6 +548,17 @@ mod tests {
 
     fn start(p: &mut Plan, limit: usize) -> Vec<String> {
         p.start_next(limit).into_iter().map(|s| s.key).collect()
+    }
+
+    #[test]
+    fn many_dependencies_do_not_take_forever() {
+        // Every step waits for all steps before it, as small models like to write it.
+        let keys: Vec<String> = (0..MAX_STEPS).map(|i| format!("s{i}")).collect();
+        let deps = |i: usize| keys[..i].iter().map(String::as_str).collect::<Vec<_>>();
+        let started = std::time::Instant::now();
+        let p = plan((0..keys.len()).map(|i| step(&keys[i], &deps(i))).collect());
+        assert!(p.precedes("s0", "s39") && !p.precedes("s39", "s0"));
+        assert!(started.elapsed().as_secs() < 2);
     }
 
     #[test]

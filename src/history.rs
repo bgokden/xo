@@ -40,12 +40,22 @@ struct Log {
     undone: Vec<Undone>,
 }
 
+/// Files that were there at some point but are missing from the state of that moment. `undo` must not
+/// take them for new ones and delete them.
+#[derive(Default)]
+struct Unsaved {
+    names: HashSet<String>,
+    /// There were more files than are looked at.
+    others: bool,
+}
+
 pub struct History {
     repo: PathBuf,
     root: PathBuf,
     /// One git at a time. Says whether the repository is ready.
     ready: tokio::sync::Mutex<bool>,
     log: Mutex<Log>,
+    unsaved: Mutex<Unsaved>,
 }
 
 fn lines(names: &[String]) -> Vec<u8> {
@@ -59,7 +69,13 @@ fn names(out: &str) -> Vec<String> {
 impl History {
     /// `folder` is xo's own folder for this project. Its contents are never saved.
     pub fn new(root: PathBuf, folder: &Path) -> Self {
-        Self { repo: folder.join("files.git"), root, ready: Default::default(), log: Default::default() }
+        Self {
+            repo: folder.join("files.git"),
+            root,
+            ready: Default::default(),
+            log: Default::default(),
+            unsaved: Default::default(),
+        }
     }
 
     async fn git(&self, args: &[&str], input: Vec<u8>) -> Result<String> {
@@ -132,11 +148,18 @@ impl History {
                 total += if ok { size } else { 0 };
                 ok
             };
-            let mut files = project_files(&root, MAX_FILES);
-            files.retain(|f| fits(f));
-            files
+            let mut files = project_files(&root, MAX_FILES + 1);
+            let others = files.len() > MAX_FILES;
+            files.truncate(MAX_FILES);
+            let (files, not): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| fits(f));
+            (files, Unsaved { names: not.into_iter().collect(), others })
         };
-        let files = tokio::task::spawn_blocking(look).await?;
+        let (files, unsaved) = tokio::task::spawn_blocking(look).await?;
+        {
+            let mut all = self.unsaved();
+            all.names.extend(unsaved.names);
+            all.others |= unsaved.others;
+        }
         let known = names(&self.git(&["ls-files", "-z"], vec![]).await?);
         let current: HashSet<&String> = files.iter().collect();
         let gone: Vec<String> = known.into_iter().filter(|f| !current.contains(f)).collect();
@@ -174,10 +197,43 @@ impl History {
         text
     }
 
-    /// Give `files` the contents they have in `state`. The others stay as they are.
-    async fn put(&self, state: &str, files: &[String]) -> Result<()> {
+    /// Give `files` the contents they have in `state`. The others stay as they are. Returns those it was
+    /// possible for, and those that were there before without being saved.
+    async fn put(&self, state: &str, files: &[String]) -> Result<(Vec<String>, Vec<String>)> {
+        // First what git ignores, because it decides which files the state could have.
+        let (rules, rest): (Vec<_>, Vec<_>) = files.iter().cloned().partition(|f| is_ignore_file(f));
+        self.put_now(state, &rules).await?;
+        let root = self.root.clone();
+        let visible = tokio::task::spawn_blocking(move || project_files(&root, usize::MAX)).await?;
+        let visible: HashSet<String> = visible.into_iter().collect();
+        let mut left = Vec::new();
+        let there = self.names_in(state).await?;
+        let mut rest = rest;
+        rest.retain(|f| {
+            if there.contains(f) || !self.root.join(f).exists() {
+                return true;
+            }
+            let unsaved = self.unsaved();
+            let was_there = unsaved.others || unsaved.names.contains(f);
+            if was_there {
+                left.push(f.clone());
+            }
+            !was_there && visible.contains(f)
+        });
+        self.put_now(state, &rest).await?;
+        Ok(([rules, rest].concat(), left))
+    }
+
+    async fn names_in(&self, state: &str) -> Result<HashSet<String>> {
         let there = self.git(&["ls-tree", "-r", "-z", "--name-only", state], vec![]).await?;
-        let there: HashSet<String> = names(&there).into_iter().collect();
+        Ok(names(&there).into_iter().collect())
+    }
+
+    async fn put_now(&self, state: &str, files: &[String]) -> Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        let there = self.names_in(state).await?;
         let (back, gone): (Vec<_>, Vec<_>) = files.iter().cloned().partition(|f| there.contains(f));
         for f in gone {
             let path = self.root.join(f);
@@ -201,6 +257,10 @@ impl History {
         let source = format!("--source={state}");
         let args = ["restore", &source, "--worktree", "--pathspec-from-file=-", "--pathspec-file-nul"];
         self.git(&args, lines(&back)).await.map(|_| ())
+    }
+
+    fn unsaved(&self) -> std::sync::MutexGuard<'_, Unsaved> {
+        self.unsaved.lock().unwrap()
     }
 
     fn log(&self) -> std::sync::MutexGuard<'_, Log> {
@@ -252,12 +312,16 @@ impl History {
             let files = self.changed(&before, &after).await?;
             if !files.is_empty() {
                 self.untouched(&after, &now, &files, force, "/undo").await?;
-                self.put(&before, &files).await?;
+                let (files, left) = self.put(&before, &files).await?;
                 let mut log = self.log();
                 if let Some(change) = log.done.pop() {
                     log.undone.push(Undone { change, files: files.clone(), replaced: now });
                 }
-                return Ok(format!("undid \"{request}\": {}", listed(&files)));
+                let left = match &left[..] {
+                    [] => String::new(),
+                    left => format!("; not saved before, so left as it is: {}", listed(left)),
+                };
+                return Ok(format!("undid \"{request}\": {}{left}", listed(&files)));
             }
             // It changed nothing, so the one before it is meant.
             self.log().done.pop();
@@ -268,8 +332,7 @@ impl History {
     pub async fn restore(&self, state: &str) -> Result<Vec<String>> {
         let now = self.save().await?;
         let files = self.changed(state, &now).await?;
-        self.put(state, &files).await?;
-        Ok(files)
+        Ok(self.put(state, &files).await?.0)
     }
 
     /// Take back the latest `undo`.
@@ -288,6 +351,10 @@ impl History {
         log.done.push(Change { after: Some(replaced), ..u.change });
         Ok(text)
     }
+}
+
+fn is_ignore_file(name: &str) -> bool {
+    matches!(name.rsplit('/').next(), Some(".gitignore" | ".ignore"))
 }
 
 /// Names for a message, not too many.
@@ -360,6 +427,25 @@ mod tests {
         p.history.redo(false).await.unwrap();
         assert_eq!((p.get("edited").as_deref(), p.get("new/x/y").as_deref()), (Some("1"), Some("new")));
         assert_eq!((p.get("becomes/folder/z").as_deref(), p.get("deep/gone")), (Some("z"), None));
+    }
+
+    #[tokio::test]
+    async fn undo_keeps_files_that_were_there_but_not_saved() {
+        let p = project();
+        p.put(".gitignore", ".env\nbuild\n");
+        p.put(".env", "SECRET");
+        p.put("build/out", "slow to make");
+        p.put("big", &"x".repeat(MAX_FILE as usize + 1));
+        p.begin("ignore less").await;
+        p.put(".gitignore", "nothing\n");
+        p.put("big", "small now");
+        p.put("made", "new");
+        p.history.close().await;
+        let text = p.history.undo(false).await.unwrap();
+        assert_eq!((p.get(".env").as_deref(), p.get("build/out").as_deref()), (Some("SECRET"), Some("slow to make")));
+        assert_eq!(p.get("big").as_deref(), Some("small now"), "its old contents are not known");
+        assert_eq!((p.get(".gitignore").as_deref(), p.get("made")), (Some(".env\nbuild\n"), None));
+        assert!(text.contains(".gitignore") && text.contains("big") && !text.contains(".env"), "{text}");
     }
 
     #[tokio::test]

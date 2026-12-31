@@ -30,7 +30,9 @@ fn files(root: &Path) -> impl Iterator<Item = (PathBuf, PathBuf)> + use<> {
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
         .map(move |e| {
             let p = e.into_path();
-            let rel = p.strip_prefix(&root).unwrap_or(&p).to_path_buf();
+            // The root may be a file itself.
+            let rel = p.strip_prefix(&root).ok().filter(|r| !r.as_os_str().is_empty());
+            let rel = rel.map_or_else(|| p.file_name().unwrap_or_default().into(), Path::to_path_buf);
             (p, rel)
         })
 }
@@ -198,6 +200,11 @@ mod tests {
         let g = json!({"pattern": "needle", "ignore_case": true, "glob": "*.rs", "context": 1});
         assert_eq!(Grep.run(&g, &ctx).await.unwrap(), "src/a.rs-1-one\nsrc/a.rs:2:Needle\n");
         assert_eq!(Grep.run(&json!({"pattern": "one", "path": "src/a.rs"}), &ctx).await.unwrap(), "src/a.rs:1:one\n");
+        let one = json!({"pattern": "one", "path": "src/a.rs", "glob": "*.rs"});
+        assert_eq!(Grep.run(&one, &ctx).await.unwrap(), "src/a.rs:1:one\n", "a file with a fitting glob");
+        assert_eq!(Find.run(&json!({"pattern": "*.rs", "path": "src/a.rs"}), &ctx).await.unwrap(), "src/a.rs");
+        let ignored = json!({"pattern": "needle", "path": "target"});
+        assert_eq!(Grep.run(&ignored, &ctx).await.unwrap(), "target/x.rs:1:needle\n", "it was asked for by name");
         assert!(Grep.run(&json!({"pattern": "("}), &ctx).await.is_err());
     }
 }

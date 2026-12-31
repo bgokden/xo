@@ -1664,8 +1664,8 @@ fn clip_line(s: &str, max: usize) -> String {
 }
 
 impl EditPlan {
-    /// The plan after the change in `args`, and the keys of removed steps.
-    fn change(&self, args: &Value, ctx: &Ctx) -> Result<(Plan, Vec<String>)> {
+    /// `plan` after the change in `args`, and the keys of removed steps.
+    fn change(&self, mut plan: Plan, args: &Value, ctx: &Ctx) -> Result<(Plan, Vec<String>)> {
         let steps = args["steps"].as_array().into_iter().flatten();
         let mut steps = steps.map(|v| parse_step(v, ctx)).collect::<Result<Vec<_>>>()?;
         if !self.0.setup.tools.iter().any(|t| t.name() == "bash") {
@@ -1679,7 +1679,6 @@ impl EditPlan {
         if let Some((i, s)) = steps.iter().enumerate().find(|(i, s)| steps[..*i].iter().any(|t| t.key == s.key)) {
             bail!("step {} uses the key `{}` again; keys must be unique", i + 1, s.key);
         }
-        let mut plan = self.0.board().plan.clone();
         plan.remove(&remove)?;
         if !steps.is_empty() {
             plan.add(steps)?;
@@ -1774,8 +1773,8 @@ impl Tool for EditPlan {
     }
 
     fn access(&self, args: &Value, ctx: &Ctx) -> Result<Access> {
-        let (plan, _) = self.change(args, ctx)?;
         let b = self.0.board();
+        let (plan, _) = self.change(b.plan.clone(), args, ctx)?;
         // It may be empty if the user changed their mind.
         if plan.is_empty() && !b.unplanned && b.plan.steps().iter().any(|s| s.status == Status::Failed) {
             bail!(
@@ -1789,9 +1788,10 @@ impl Tool for EditPlan {
 
     async fn run(&self, args: &Value, ctx: &Ctx) -> Result<String> {
         let team = &self.0;
-        let (plan, removed) = self.change(args, ctx)?;
         {
+            // Steps may finish at any moment, and that must not get lost.
             let mut b = team.board();
+            let (plan, removed) = self.change(b.plan.clone(), args, ctx)?;
             b.plan = plan;
             let Board { plan, put_off, .. } = &mut *b;
             put_off.retain(|key, _| plan.get(key).is_some());
