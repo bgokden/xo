@@ -7,6 +7,7 @@ use crate::config::MemoryConfig;
 use crate::mail::Inbox;
 use crate::memory::{Memory, digest, fit, pieces, transcript};
 use crate::models::{Models, Role};
+use crate::prompt;
 use crate::provider::{Request, is_rejection, is_transient};
 use crate::session::Session;
 use crate::target::{Candidate, Target};
@@ -182,6 +183,9 @@ pub enum Outcome {
     /// Stopped by a limit, for this reason.
     Stopped(String),
 }
+
+/// How often a model may try again after a reply that was cut off.
+const MAX_CUTS: usize = 2;
 
 /// How often the size of a request is halved for a backend that objects to it.
 const MAX_SHRINK: u32 = 4;
@@ -359,6 +363,7 @@ impl Agent {
         let (mut retries, mut failures, mut shrink) = (0, 0, 0);
         let defs = self.definitions();
         let mut last_calls = (Vec::<(String, Value)>::new(), 0);
+        let mut cuts = 0;
         for _ in 0..self.max_steps {
             while let Some(text) = self.inbox.as_mut().and_then(Inbox::try_next) {
                 self.receive(&text, ui);
@@ -413,6 +418,15 @@ impl Agent {
             ui.reply_end(&Stats { used, num_ctx: self.target.num_ctx, tokens_per_sec: reply.tokens_per_sec });
 
             let calls = reply.message.tool_calls.clone();
+            if reply.truncated && calls.is_empty() && cuts < MAX_CUTS {
+                cuts += 1;
+                ui.notice("the reply was too long or repeated itself; asking for a shorter one");
+                let start = clip_head(reply.message.content.trim(), 1000);
+                let start = if start.is_empty() { "[nothing but thoughts]".into() } else { start };
+                self.push(Message::new("assistant", start), ui);
+                self.push(Message::new("user", prompt::CUT_OFF), ui);
+                continue;
+            }
             let text = reply.message.content.trim().to_string();
             // Saying nothing is fine after acting, but not instead of it.
             let acted = self.memory.window.last().is_some_and(|m| m.role == "tool");
@@ -928,6 +942,8 @@ pub mod testing {
         pub forms: Mutex<VecDeque<Value>>,
         /// Reject schemas, as some hosted models do.
         pub no_schema: bool,
+        /// How often it admits that it only described its work.
+        pub idle: Mutex<usize>,
         /// The last message of each request.
         pub seen: Mutex<Vec<String>>,
         /// The same for requests with a schema.
@@ -947,6 +963,12 @@ pub mod testing {
             let size: usize = req.messages.iter().map(Message::est_tokens).sum();
             anyhow::ensure!(self.max_tokens == 0 || size <= self.max_tokens, "prompt exceeds maximum context length");
             let asks_json = req.messages.last().is_some_and(|m| m.content.contains("follows this schema"));
+            if req.messages.last().is_some_and(|m| m.content.starts_with(prompt::DONE_CHECK)) {
+                let mut idle = self.idle.lock().unwrap();
+                let next = if *idle > 0 { "still_to_do" } else { "finished" };
+                *idle = idle.saturating_sub(1);
+                return Ok(Reply { message: say(&format!("{{\"next\": \"{next}\"}}")), ..Default::default() });
+            }
             if req.schema.is_some() || asks_json {
                 anyhow::ensure!(!self.no_schema || asks_json, crate::provider::StatusError::new(400, "no schemas"));
                 self.asked.lock().unwrap().push(req.messages.last().map_or(String::new(), |m| m.content.clone()));
@@ -962,7 +984,8 @@ pub mod testing {
             let message = self.replies.lock().unwrap().pop_front();
             let message = message.ok_or_else(|| anyhow::anyhow!("script exhausted"))?;
             on(&message.content);
-            Ok(Reply { message, ..Default::default() })
+            let truncated = message.content.starts_with("[cut] ");
+            Ok(Reply { message, truncated, ..Default::default() })
         }
         async fn models(&self) -> Result<Vec<ModelInfo>> {
             Ok(vec![])
@@ -1131,6 +1154,18 @@ mod tests {
             assert_eq!(a.ask_json(&ask, &schema).await.unwrap(), json!({"ok": 1}));
             assert!(script.asked.lock().unwrap()[0].contains("Is it right?"), "the question itself stays");
         }
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_was_cut_off_gets_another_try() {
+        let endless = || say(&format!("[cut] {}", "again ".repeat(5000)));
+        let (_d, mut a) = solo(vec![endless(), say("short")]);
+        assert_eq!(a.run("go", &mut TestUi::default()).await.unwrap(), answer("short"));
+        assert!(a.memory.window[1].content.len() < 1200, "the loop does not fill the memory");
+        assert!(a.memory.window[2].content.contains("cut off"));
+        let (_d, mut a) = solo(vec![endless(), endless(), endless(), say("never asked")]);
+        let end = a.run("go", &mut TestUi::default()).await.unwrap();
+        assert!(matches!(&end, Outcome::Stopped(why) if why.contains("cut off")), "{end:?}");
     }
 
     #[tokio::test]

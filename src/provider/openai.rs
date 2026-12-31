@@ -90,6 +90,7 @@ impl Provider for OpenAi {
         // Tool calls arrive in fragments.
         let mut calls = Calls::new();
         let mut finished = false;
+        let (mut in_thinking, mut in_content) = (Loop::default(), Loop::default());
         each_line(resp, |line| {
             let Some(data) = line.strip_prefix("data:") else { return Ok(true) };
             let data = data.trim();
@@ -124,6 +125,10 @@ impl Provider for OpenAi {
                     bail!("backend sent an implausible tool call index");
                 }
                 add_fragment(&mut calls, c);
+            }
+            if in_thinking.is_in(&reply.message.thinking) || in_content.is_in(&reply.message.content) {
+                (finished, reply.truncated) = (true, true);
+                return Ok(false);
             }
             Ok(true)
         })

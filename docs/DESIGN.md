@@ -120,6 +120,8 @@ A check is only as good as its command. One that always succeeds proves nothing.
 
 **Running out of steps is worse than failing.** Such an attempt is slow and expensive, and the next one builds on what it left half done. In a test with a hard bug, up to ten in a row ended with less working than before, at ten times the price of a single agent. So the worker first writes down what it tried and learned. After the second such attempt in a row, `xo` puts the files back to how the last successful step left them, or to how they were before the request, and the next attempt starts from there with these reports. After the third, you decide. If other steps are running, the files stay as they are.
 
+**Describing work is not doing it.** Small models sometimes end with "the following changes are required". If a worker that may change files changed none, xo asks it one short question with a fixed choice: is something still to do? If so, it is sent back, at most twice, and then the step fails. Nobody is asked when the hidden history shows that its commands changed something. A check does not replace this, because tests that passed before also pass when nothing was done.
+
 **Failed attempts are limited** to 10 for each request: rounds, failed steps and failed repairs together, however often the manager changes the plan. Then nothing new starts, and you decide: `/go` or a new message continues with a fresh limit.
 
 Code adds to the report which files the worker changed, which commands really ran and whether they succeeded, and the output of a failed last command. So a claim such as "all tests pass" can be compared with the record. The manager and the interface agent are told to mention no other tests. Files changed through `bash` are only noticed when one worker does the whole request.
@@ -269,6 +271,8 @@ A message that does not fit must never end a turn. The defences, in order:
 5. **If summarizing fails**, a plain outline (first line of each message and its tool calls) takes the summary's place.
 6. **`memory::fit`** checks every request just before it is sent. It cuts the middle out of the largest texts and then drops the oldest messages until the request leaves a quarter of the free context for the reply. It changes only what is sent, not what is stored.
 7. **If the backend still says the request is too long**, it is retried at half the size, up to four times. If the request cannot get any smaller, the next model gets its turn at once.
+
+**Replies have an end too.** A small model can repeat itself for ever: one wrote 9,645 tokens in 14 minutes before it was stopped from outside. With Ollama, a reply gets at most a quarter of the context, and with every backend it ends when its last 3,000 bytes are only repetitions. The model is then asked for smaller steps, up to twice. The start of the cut reply is kept, so the loop does not fill the memory.
 
 Token counts are estimated as bytes / 3.5. After each reply the estimate is compared with the backend's real count and scaled up if it was too low, but never down. This matters most with Ollama, which can drop the start of an oversized prompt without reporting an error.
 

@@ -46,7 +46,8 @@ impl Provider for Ollama {
         messages.extend(req.messages.iter().map(wire));
         let mut body = json!({
             "model": req.model, "messages": messages, "stream": true,
-            "keep_alive": "30m", "options": {"num_ctx": req.num_ctx},
+            // Without a limit, a model in a loop would go on for ever.
+            "keep_alive": "30m", "options": {"num_ctx": req.num_ctx, "num_predict": req.num_ctx / 4},
         });
         if !req.tools.is_empty() {
             body["tools"] = json!(req.tools);
@@ -63,6 +64,7 @@ impl Provider for Ollama {
 
         let mut reply = Reply { message: Message::new("assistant", ""), ..Default::default() };
         let mut done = false;
+        let (mut thinking, mut content) = (Loop::default(), Loop::default());
         each_line(resp, |line| {
             let v: Value = serde_json::from_str(line).context("invalid JSON from Ollama")?;
             if let Some(e) = v["error"].as_str() {
@@ -92,6 +94,9 @@ impl Provider for Ollama {
                 reply.truncated = v["done_reason"].as_str() == Some("length");
                 let ns = n("eval_duration");
                 reply.tokens_per_sec = (ns > 0).then_some(reply.output_tokens as f64 * 1e9 / ns as f64);
+            }
+            if !done && (thinking.is_in(&reply.message.thinking) || content.is_in(&reply.message.content)) {
+                (done, reply.truncated) = (true, true);
             }
             Ok(!done)
         })

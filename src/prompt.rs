@@ -218,6 +218,20 @@ pub const NOTHING_CHANGED: &str = "The step is not finished: your edits failed, 
 messages, find the right files with ls or grep, read them and make the change. If the change is already there, run a \
 command that shows it. If you cannot do it, start your report with FAILED and say why.";
 
+pub const CUT_OFF: &str = "Your reply was cut off because it was too long or repeated itself. Go on in smaller steps: \
+make one tool call at a time, write long files in several parts, and keep reports short.";
+
+/// Asked when a worker comes to an end without having changed a file.
+pub const DONE_CHECK: &str = "You changed no file in this step. Compare your report with what the step asks for. Answer \
+as JSON, in next:
+- still_to_do: something should be changed, created or run, and you only described, planned or announced it. Nobody else \
+will do it.
+- finished: the step only asks for information, everything was already as it should be, or your commands did all of it.";
+
+pub const ONLY_WORDS: &str = "The step is not finished: you described the work, but did not do it. Nobody else will. Do \
+it now with your tools, one change after the other. Then write your complete report again. If you cannot do it, start \
+your report with FAILED and say why.";
+
 pub const UNTESTED: &str = "You changed files but have not checked them since. Run the project's tests, or a command that \
 shows the change works, and fix what is wrong. If there is nothing to run, say so. Then write your complete report again.";
 

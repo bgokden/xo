@@ -196,6 +196,37 @@ async fn changes_have_to_pass_their_checks() {
 }
 
 #[tokio::test]
+async fn describing_the_work_is_not_doing_it() {
+    let plan = say("The changes required are as follows: ...");
+    let go = |idle: usize, worker: Vec<Message>| async move {
+        let o = direct(vec![forward(), say("ok"), say("done")], vec![say("ok"), say("ok")], worker);
+        *o.worker.idle.lock().unwrap() = idle;
+        o.team.user_says("rename it");
+        let ok = o.settled().await;
+        (ok, seen(&o.worker), o)
+    };
+    let (ok, told, o) = go(1, vec![plan.clone(), change(), run("true"), say("did it")]).await;
+    assert!(ok && told[1].contains("described the work") && o.cwd.join("a.txt").exists(), "{told:?}");
+    // It never does anything.
+    let (ok, told, o) = go(9, vec![plan.clone(); 4]).await;
+    assert!(!ok && told.len() == 3, "{told:?}");
+    assert!(o.team.describe_plan().contains("only described"), "{}", o.team.describe_plan());
+    // Commands can do the work too, and then nobody has to be asked.
+    let (ok, told, o) = go(1, vec![run("echo x > b.txt"), say("did it")]).await;
+    assert!(ok && told.len() == 2 && *o.worker.idle.lock().unwrap() == 1, "{told:?}");
+}
+
+#[tokio::test]
+async fn a_check_that_passed_before_does_not_prove_that_work_was_done() {
+    let step = json!([{"key": "x", "task": "X", "check": "true"}]);
+    let worker = vec![say("I would change a.txt"), change(), say("did it")];
+    let o = office(vec![forward(), say("ok"), say("done")], vec![add(step), say("done")], worker, 0);
+    *o.worker.idle.lock().unwrap() = 1;
+    o.team.user_says("go");
+    assert!(o.settled().await && o.cwd.join("a.txt").exists(), "{}", o.team.describe_plan());
+}
+
+#[tokio::test]
 async fn untested_changes_are_sent_back_once() {
     let (ok, told, report) = one_step(vec![change(), say("done"), say("all tests pass")]).await;
     assert!(ok && told[2].contains("not checked"), "{told:?}");

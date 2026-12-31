@@ -234,6 +234,23 @@ impl Team {
         (true, report)
     }
 
+    /// Whether a worker that used neither `write` nor `edit` did its work. Small models describe changes instead of
+    /// making them, and a check that passed before the work passes without it too.
+    async fn is_done(&self, key: &str, worker: &Agent) -> bool {
+        // Only one step works on a whole request, so all changes since then are its own.
+        let before = {
+            let b = self.board();
+            b.before.clone().filter(|_| b.plan.get(key).is_some_and(|s| s.whole))
+        };
+        if let Some(before) = before
+            && self.changed_since(&before).await.is_some_and(|(files, _)| !files.is_empty())
+        {
+            return true;
+        }
+        // Without a usable answer, its report counts.
+        worker.choose(prompt::DONE_CHECK, &["still_to_do", "finished"]).await.as_deref() != Some("still_to_do")
+    }
+
     /// Let the worker work, and send it back while its tests are failing or
     /// missing. If the step has a check, that decides about the tests.
     pub(super) async fn supervise(
@@ -245,6 +262,7 @@ impl Team {
         ui: &mut AgentUi,
     ) -> (bool, String) {
         let can_test = worker.tools.iter().any(|t| t.name() == "bash");
+        let can_change = worker.tools.iter().any(|t| t.name() == "write");
         let (mut corrections, mut reminded) = (0, false);
         loop {
             let text = match worker.run(&message, ui).await {
@@ -280,6 +298,13 @@ impl Team {
                 format!(
                     "The step is not finished: your change broke {file}. Read it, fix it, and write your report again."
                 )
+            } else if can_change && !changed && !self.is_done(key, worker).await {
+                if corrections == MAX_CORRECTIONS {
+                    return (false, format!("Nothing was changed, only described.\n\n{text}"));
+                }
+                corrections += 1;
+                ui.notice("it only described the work, so it is not done yet");
+                prompt::ONLY_WORDS.into()
             } else if has_check {
                 return (true, text);
             } else if work.untested && can_test && !reminded {

@@ -35,7 +35,7 @@ pub struct Reply {
     pub prompt_tokens: usize,
     pub output_tokens: usize,
     pub tokens_per_sec: Option<f64>,
-    /// The reply was cut off by a length limit.
+    /// The reply was cut off by a length limit, or because it only repeated itself.
     pub truncated: bool,
 }
 
@@ -101,6 +101,28 @@ impl std::fmt::Display for StatusError {
 
 impl std::error::Error for StatusError {}
 
+/// Notices a model that repeats itself without end, which small ones sometimes do.
+#[derive(Default)]
+pub struct Loop {
+    checked: usize,
+}
+
+impl Loop {
+    /// Bytes that have to consist of nothing but repetitions, and the longest text that is repeated.
+    const LENGTH: usize = 3000;
+    const PERIOD: usize = 300;
+
+    /// Whether `text`, which grows from call to call, ends in a loop.
+    pub fn is_in(&mut self, text: &str) -> bool {
+        if text.len() < (self.checked + 500).max(Self::LENGTH) {
+            return false;
+        }
+        self.checked = text.len();
+        let end = &text.as_bytes()[text.len() - Self::LENGTH..];
+        (1..=Self::PERIOD).any(|p| end[p..] == end[..end.len() - p])
+    }
+}
+
 /// The backend stopped in the middle of its answer.
 #[derive(Debug)]
 pub struct CutOff;
@@ -162,4 +184,20 @@ async fn each_line(resp: reqwest::Response, mut f: impl FnMut(&str) -> Result<bo
         f(rest.trim())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endless_repetition_is_noticed() {
+        let grow = |text: &str| {
+            let mut l = Loop::default();
+            text.char_indices().any(|(i, _)| l.is_in(&text[..i]))
+        };
+        assert!(grow(&"I will now fix it.\n".repeat(400)) && grow(&format!("Fine. {}", "é".repeat(4000))));
+        let table: String = (0..500).map(|i| format!("| {i} | the same words |\n")).collect();
+        assert!(!grow(&table) && !grow(&"-".repeat(2000)));
+    }
 }
