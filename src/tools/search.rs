@@ -29,9 +29,13 @@ fn files(root: &Path) -> impl Iterator<Item = (PathBuf, PathBuf)> + use<> {
 
 fn walk(root: &Path, links: bool) -> impl Iterator<Item = (PathBuf, PathBuf)> + use<> {
     let root = root.to_path_buf();
+    // As in git, ignore files count up to the root of the repository. Without one, those of folders above the project
+    // are not about it.
+    let in_repository = root.ancestors().any(|d| d.join(".git").exists());
     WalkBuilder::new(&root)
         .hidden(false)
-        .require_git(false)
+        .require_git(in_repository)
+        .parents(in_repository)
         .filter_entry(|e| e.file_name() != ".git")
         .sort_by_file_path(|a, b| a.cmp(b))
         .build()

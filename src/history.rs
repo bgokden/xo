@@ -3,11 +3,12 @@
 //! it works without git in the project and never touches the user's own.
 use crate::tools::{clip_head, project_files_and_links};
 use anyhow::{Context, Result, bail};
-use std::collections::HashSet;
-use std::os::unix::fs::DirBuilderExt;
+use std::collections::{HashMap, HashSet};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -16,6 +17,11 @@ use tokio::process::Command;
 const MAX_FILE: u64 = 10 << 20;
 const MAX_TOTAL: u64 = 1 << 30;
 const MAX_FILES: usize = 50_000;
+/// Saved files that git ignores by now are still saved, but not more than these.
+const MAX_FOLLOWED: usize = 1000;
+
+/// States are kept for this long.
+const EXPIRES: Duration = Duration::from_secs(14 * 24 * 3600);
 
 /// A state of the project: the name of a git tree.
 pub type State = String;
@@ -56,6 +62,19 @@ pub struct History {
     ready: tokio::sync::Mutex<bool>,
     log: Mutex<Log>,
     unsaved: Mutex<Unsaved>,
+    /// Permissions that git does not store, such as those of a private file.
+    modes: Mutex<HashMap<String, u32>>,
+    /// A save has begun. If it still says so when the next one begins, that one was stopped.
+    saving: AtomicBool,
+    /// The state that was kept last.
+    kept: Mutex<State>,
+}
+
+/// Whether there is a file or link at `name` that does not lie behind a link.
+fn is_there(root: &Path, name: &str) -> bool {
+    let path = root.join(name);
+    let behind = path.ancestors().skip(1).take_while(|p| *p != root).any(|p| p.is_symlink());
+    !behind && path.symlink_metadata().is_ok_and(|m| !m.is_dir())
 }
 
 fn lines(names: &[String]) -> Vec<u8> {
@@ -75,6 +94,9 @@ impl History {
             ready: Default::default(),
             log: Default::default(),
             unsaved: Default::default(),
+            modes: Default::default(),
+            saving: Default::default(),
+            kept: Default::default(),
         }
     }
 
@@ -119,15 +141,47 @@ impl History {
         // Contents stay as they are, whatever the project's own attributes say.
         std::fs::create_dir_all(self.repo.join("info"))?;
         std::fs::write(self.repo.join("info/attributes"), "* -text -filter -ident -working-tree-encoding\n")?;
-        // Nothing refers to old states, so this removes them.
+        // Old states go when nothing refers to them any more. Those of other sessions that are still open stay.
+        let refs = self.git(&["for-each-ref", "--format=%(refname)", "refs/xo"], vec![]).await?;
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+        let is_old = |name: &&str| {
+            let began = name.rsplit('/').next().and_then(|n| n.split('-').next()?.parse().ok());
+            began.is_none_or(|secs| Duration::from_secs(secs) + EXPIRES < now)
+        };
+        let old: String = refs.lines().filter(is_old).map(|name| format!("delete {name}\n")).collect();
+        self.git(&["update-ref", "--stdin"], old.into_bytes()).await?;
         self.git(&["prune", "--expire=2.weeks.ago"], vec![]).await.map(|_| ())
+    }
+
+    /// Have git keep a state, which it does as long as something refers to it.
+    async fn keep(&self, state: &str) -> Result<()> {
+        if *self.kept.lock().unwrap() == state {
+            return Ok(());
+        }
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+        let name = format!("refs/xo/{}-{}-{}", now.as_secs(), now.subsec_nanos(), std::process::id());
+        self.git(&["update-ref", &name, state], vec![]).await?;
+        *self.kept.lock().unwrap() = state.into();
+        Ok(())
     }
 
     /// Save the project as it is now.
     pub async fn save(&self) -> Result<State> {
         let mut ready = self.ready.lock().await;
+        let stopped = self.saving.swap(true, Ordering::Relaxed);
+        let state = self.save_now(&mut ready, stopped).await;
+        self.saving.store(false, Ordering::Relaxed);
+        state
+    }
+
+    async fn save_now(&self, ready: &mut bool, stopped: bool) -> Result<State> {
         // A git that was stopped leaves its lock behind.
         let lock = self.repo.join("index.lock");
+        if stopped && lock.exists() {
+            // Give it a moment to be gone.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = std::fs::remove_file(&lock);
+        }
         let old = |m: std::fs::Metadata| m.modified().ok()?.elapsed().ok();
         if lock.metadata().ok().and_then(old).is_some_and(|age| age > Duration::from_secs(30)) {
             let _ = std::fs::remove_file(&lock);
@@ -137,8 +191,10 @@ impl History {
             *ready = true;
         }
         let (root, own) = (self.root.clone(), self.repo.parent().and_then(|p| p.canonicalize().ok()));
+        let known = names(&self.git(&["ls-files", "-z"], vec![]).await?);
         let look = move || {
             let mut total = 0;
+            let mut modes = Vec::new();
             let mut fits = |f: &String| {
                 let path = root.join(f);
                 // A link is saved as a link, wherever it leads.
@@ -149,28 +205,41 @@ impl History {
                     size <= MAX_FILE && total + size <= MAX_TOTAL && !own.as_ref().is_some_and(|o| path.starts_with(o));
                 let ok = ok && (is_link || std::fs::File::open(&path).is_ok());
                 total += if ok { size } else { 0 };
+                if ok
+                    && !is_link
+                    && let Ok(m) = path.metadata()
+                {
+                    modes.push((f.clone(), m.permissions().mode() & 0o777));
+                }
                 ok
             };
             let mut files = project_files_and_links(&root, MAX_FILES + 1);
             let others = files.len() > MAX_FILES;
             files.truncate(MAX_FILES);
-            let (files, not): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| fits(f));
-            (files, Unsaved { names: not.into_iter().collect(), others })
+            // What was saved before and is ignored now can still change, and is still the user's.
+            let listed: HashSet<&String> = files.iter().collect();
+            let hidden = known.iter().filter(|f| !listed.contains(f) && is_there(&root, f));
+            let mut hidden: Vec<String> = hidden.cloned().collect();
+            let rest = hidden.split_off(hidden.len().min(MAX_FOLLOWED));
+            let (files, not): (Vec<_>, Vec<_>) = files.into_iter().chain(hidden).partition(|f| fits(f));
+            (files, Unsaved { names: not.into_iter().chain(rest).collect(), others }, known, modes)
         };
-        let (files, unsaved) = tokio::task::spawn_blocking(look).await?;
+        let (files, unsaved, known, modes) = tokio::task::spawn_blocking(look).await?;
+        self.modes.lock().unwrap().extend(modes);
         {
             let mut all = self.unsaved();
             all.names.extend(unsaved.names);
             all.others |= unsaved.others;
         }
-        let known = names(&self.git(&["ls-files", "-z"], vec![]).await?);
         let current: HashSet<&String> = files.iter().collect();
         let gone: Vec<String> = known.into_iter().filter(|f| !current.contains(f)).collect();
         if !gone.is_empty() {
             self.git(&["update-index", "--force-remove", "-z", "--stdin"], lines(&gone)).await?;
         }
         self.git(&["update-index", "--add", "--remove", "--replace", "-z", "--stdin"], lines(&files)).await?;
-        Ok(self.git(&["write-tree"], vec![]).await?.trim().to_string())
+        let state = self.git(&["write-tree"], vec![]).await?.trim().to_string();
+        self.keep(&state).await?;
+        Ok(state)
     }
 
     /// Files that differ between two states.
@@ -259,7 +328,19 @@ impl History {
         }
         let source = format!("--source={state}");
         let args = ["restore", &source, "--worktree", "--pathspec-from-file=-", "--pathspec-file-nul"];
-        self.git(&args, lines(&back)).await.map(|_| ())
+        self.git(&args, lines(&back)).await?;
+        let modes = self.modes.lock().unwrap();
+        for f in &back {
+            let path = self.root.join(f);
+            let (Some(mode), Ok(about)) = (modes.get(f), path.symlink_metadata()) else { continue };
+            if about.is_symlink() {
+                continue;
+            }
+            // Whether it can be run is part of the state.
+            let runs = if about.permissions().mode() & 0o100 != 0 { (mode & 0o444) >> 2 } else { 0 };
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode & 0o666 | runs))?;
+        }
+        Ok(())
     }
 
     fn unsaved(&self) -> std::sync::MutexGuard<'_, Unsaved> {
@@ -299,6 +380,14 @@ impl History {
         if !force && !edited.is_empty() {
             bail!("{} changed after that; `{command} anyway` overwrites this too", listed(&edited));
         }
+        let saved = self.names_in(now).await?;
+        let lost: Vec<_> = files.iter().filter(|f| !saved.contains(*f) && is_there(&self.root, f)).cloned().collect();
+        if !force && !lost.is_empty() {
+            bail!(
+                "{} cannot be saved now, so it could not be brought back; `{command} anyway` overwrites it",
+                listed(&lost)
+            );
+        }
         Ok(())
     }
 
@@ -320,11 +409,7 @@ impl History {
                 if let Some(change) = log.done.pop() {
                     log.undone.push(Undone { change, files: files.clone(), replaced: now });
                 }
-                let left = match &left[..] {
-                    [] => String::new(),
-                    left => format!("; not saved before, so left as it is: {}", listed(left)),
-                };
-                return Ok(format!("undid \"{request}\": {}{left}", listed(&files)));
+                return Ok(format!("undid \"{request}\": {}", outcome(&files, &left)));
             }
             // It changed nothing, so the one before it is meant.
             self.log().done.pop();
@@ -347,10 +432,10 @@ impl History {
             bail!("there is nothing to redo");
         };
         self.untouched(&before, &now, &files, force, "/redo").await?;
-        self.put(&replaced, &files).await?;
+        let (done, left) = self.put(&replaced, &files).await?;
         let mut log = self.log();
         let Some(u) = log.undone.pop() else { bail!("there is nothing to redo") };
-        let text = format!("brought back \"{}\": {}", u.change.request, listed(&files));
+        let text = format!("brought back \"{}\": {}", u.change.request, outcome(&done, &left));
         log.done.push(Change { after: Some(replaced), ..u.change });
         Ok(text)
     }
@@ -358,6 +443,11 @@ impl History {
 
 fn is_ignore_file(name: &str) -> bool {
     matches!(name.rsplit('/').next(), Some(".gitignore" | ".ignore"))
+}
+
+fn outcome(done: &[String], left: &[String]) -> String {
+    let done = if done.is_empty() { "nothing".into() } else { listed(done) };
+    if left.is_empty() { done } else { format!("{done}; not saved, so left as it is: {}", listed(left)) }
 }
 
 /// Names for a message, not too many.
@@ -449,6 +539,130 @@ mod tests {
         assert_eq!(p.get("big").as_deref(), Some("small now"), "its old contents are not known");
         assert_eq!((p.get(".gitignore").as_deref(), p.get("made")), (Some(".env\nbuild\n"), None));
         assert!(text.contains(".gitignore") && text.contains("big") && !text.contains(".env"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_ignored_now_is_still_the_users() {
+        let p = project();
+        p.put(".env", "A=1");
+        p.begin("ignore .env").await;
+        p.put(".gitignore", ".env\n");
+        p.history.close().await;
+        p.put(".env", "A=1 KEY=new");
+        let text = p.history.undo(false).await.unwrap();
+        assert_eq!((p.get(".env").as_deref(), p.get(".gitignore")), (Some("A=1 KEY=new"), None), "{text}");
+        // The same when the request changed the file too.
+        p.begin("change it").await;
+        p.put(".gitignore", ".env\n");
+        p.put(".env", "A=2");
+        p.history.close().await;
+        p.put(".env", "A=2 KEY=new");
+        assert!(p.history.undo(false).await.unwrap_err().to_string().contains(".env changed after that"));
+        p.history.undo(true).await.unwrap();
+        assert_eq!(p.get(".env").as_deref(), Some("A=1 KEY=new"));
+        p.history.redo(false).await.unwrap();
+        assert_eq!(p.get(".env").as_deref(), Some("A=2 KEY=new"), "nothing is lost for good");
+    }
+
+    #[tokio::test]
+    async fn what_cannot_be_brought_back_is_not_overwritten_silently() {
+        let p = project();
+        p.put("data", "small");
+        p.begin("grow").await;
+        p.put("data", &"x".repeat(MAX_FILE as usize + 1));
+        p.history.close().await;
+        assert!(p.history.undo(false).await.unwrap_err().to_string().contains("data cannot be saved"));
+        p.history.undo(true).await.unwrap();
+        assert_eq!(p.get("data").as_deref(), Some("small"));
+        let text = p.history.redo(false).await.unwrap();
+        assert!(text.contains("nothing; not saved, so left as it is: data"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn private_files_stay_private() {
+        let p = project();
+        let mode = |name: &str| p.dir.path().join("p").join(name).metadata().unwrap().permissions().mode() & 0o777;
+        let set = |name: &str, mode: u32| {
+            std::fs::set_permissions(p.dir.path().join("p").join(name), std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        for (name, m) in [("key", 0o600), ("run", 0o700), ("plain", 0o644)] {
+            p.put(name, "1");
+            set(name, m);
+        }
+        p.begin("x").await;
+        p.put("key", "2");
+        p.put("plain", "2");
+        p.remove("run");
+        p.history.close().await;
+        p.history.undo(false).await.unwrap();
+        assert_eq!((mode("key"), mode("run"), mode("plain")), (0o600, 0o700, 0o644));
+    }
+
+    #[tokio::test]
+    async fn ignore_files_above_the_project_do_not_hide_it() {
+        for repository in [true, false] {
+            let p = project();
+            std::fs::write(p.dir.path().join(".gitignore"), "*\n").unwrap();
+            if repository {
+                std::fs::create_dir(p.dir.path().join("p/.git")).unwrap();
+            }
+            p.put("a", "1");
+            p.begin("x").await;
+            p.put("a", "2");
+            p.history.close().await;
+            p.history.undo(false).await.unwrap();
+            assert_eq!(p.get("a").as_deref(), Some("1"));
+        }
+    }
+
+    #[tokio::test]
+    async fn another_session_does_not_delete_what_this_one_needs() {
+        let p = project();
+        p.put("a", "original");
+        p.history.save().await.unwrap();
+        // All of this was written weeks ago.
+        let objects = p.history.repo.join("objects");
+        let old = std::time::SystemTime::now() - EXPIRES * 2;
+        let mut open = vec![objects];
+        while let Some(folder) = open.pop() {
+            for e in std::fs::read_dir(folder).unwrap().flatten() {
+                match e.path().is_dir() {
+                    true => open.push(e.path()),
+                    false => std::fs::File::open(e.path()).unwrap().set_modified(old).unwrap(),
+                }
+            }
+        }
+        let refs = p.history.git(&["for-each-ref", "--format=%(refname) %(objectname)"], vec![]).await.unwrap();
+        let (name, state) = refs.trim().split_once(' ').unwrap();
+        p.history.git(&["update-ref", "refs/xo/1000-0-1", state], vec![]).await.unwrap();
+        p.history.git(&["update-ref", "-d", name], vec![]).await.unwrap();
+
+        let session = || History::new(p.history.root.clone(), &p.dir.path().join("own"));
+        let (first, second) = (session(), session());
+        first.begin("x", first.save().await.unwrap());
+        p.put("a", "changed");
+        first.close().await;
+        second.save().await.unwrap();
+        first.undo(false).await.unwrap();
+        assert_eq!(p.get("a").as_deref(), Some("original"));
+        let refs = p.history.git(&["for-each-ref"], vec![]).await.unwrap();
+        assert!(!refs.contains("refs/xo/1000-") && !refs.is_empty(), "old states expire: {refs}");
+    }
+
+    #[tokio::test]
+    async fn a_save_that_was_stopped_does_not_block_the_next() {
+        let p = project();
+        p.put("a", "1");
+        p.history.save().await.unwrap();
+        // What a git leaves behind that was killed while saving.
+        std::fs::write(p.history.repo.join("index.lock"), "").unwrap();
+        p.history.saving.store(true, Ordering::Relaxed);
+        p.put("a", "2");
+        p.history.save().await.unwrap();
+        // The lock of a git that someone else runs is respected.
+        std::fs::write(p.history.repo.join("index.lock"), "").unwrap();
+        p.put("a", "3");
+        assert!(p.history.save().await.is_err());
     }
 
     #[tokio::test]
